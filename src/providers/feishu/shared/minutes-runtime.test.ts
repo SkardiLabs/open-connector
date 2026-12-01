@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { serializeRuntimeActionResult } from "../../../server/api/runtime-api.ts";
 import { provider as larkProvider } from "../../lark/definition.ts";
+import { toProviderExecutionError } from "../../provider-runtime.ts";
 import { feishuActions, feishuOAuthScopesFor } from "../actions.ts";
 import { provider as feishuProvider } from "../definition.ts";
 import { createFeishuJsonRequest } from "./client.ts";
@@ -127,6 +129,8 @@ describe("Feishu video meeting artifacts through the meeting note", () => {
   interface MeetingFixture {
     readonly meeting?: Record<string, unknown>;
     readonly relatedArtifacts?: Record<string, unknown>;
+    readonly meetingAnswer?: () => Response;
+    readonly artifactsAnswer?: () => Response;
     readonly note?: () => Response;
   }
 
@@ -138,12 +142,25 @@ describe("Feishu video meeting artifacts through the meeting note", () => {
       if (url.pathname.includes("/vc/v1/notes/")) {
         return fixture.note!();
       }
-      const data =
-        url.searchParams.get("query_mode") === "1"
-          ? { related_artifacts: fixture.relatedArtifacts ?? {} }
-          : { meeting: fixture.meeting ?? { id: meetingId, note_id: "note_1" } };
-      return Response.json({ code: 0, msg: "success", data });
+      if (url.searchParams.get("query_mode") === "1") {
+        return (
+          fixture.artifactsAnswer?.() ??
+          Response.json({ code: 0, msg: "success", data: { related_artifacts: fixture.relatedArtifacts ?? {} } })
+        );
+      }
+      return (
+        fixture.meetingAnswer?.() ??
+        Response.json({
+          code: 0,
+          msg: "success",
+          data: { meeting: fixture.meeting ?? { id: meetingId, note_id: "note_1" } },
+        })
+      );
     });
+  }
+
+  function refusal(status: number, code: number): () => Response {
+    return () => Response.json({ code, msg: "no permission" }, { status });
   }
 
   function noteAnswer(artifacts: readonly Record<string, unknown>[] = noteArtifacts): () => Response {
@@ -217,6 +234,77 @@ describe("Feishu video meeting artifacts through the meeting note", () => {
 
     await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).rejects.toMatchObject({
       status: 500,
+    });
+  });
+
+  it("fills both tokens from the note when Feishu refuses the related artifacts after the meeting", async () => {
+    const fetcher = meetingFetcher({ artifactsAnswer: refusal(403, 121005), note: noteAnswer() });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toEqual({
+      meeting: { id: meetingId, note_id: "note_1" },
+      relatedArtifacts: { note_doc_token: "doxcn_note_from_note", verbatim_doc_token: "doxcn_verbatim_from_note" },
+    });
+    expect(notePaths(fetcher)).toEqual(["/open-apis/vc/v1/notes/note_1"]);
+  });
+
+  it.each([
+    [404, 121004],
+    [400, 121002],
+    [400, 99991679],
+  ])("answers no related artifacts when that request answers HTTP %i code %i", async (status, code) => {
+    const fetcher = meetingFetcher({ meeting: { id: meetingId }, artifactsAnswer: refusal(status, code) });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toEqual({
+      meeting: { id: meetingId },
+      relatedArtifacts: {},
+    });
+  });
+
+  it("answers no related artifacts when that request is refused and the meeting has no note", async () => {
+    const fetcher = meetingFetcher({ meeting: { id: meetingId }, artifactsAnswer: refusal(403, 121005) });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toEqual({
+      meeting: { id: meetingId },
+      relatedArtifacts: {},
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails when the related artifacts request fails for any other reason", async () => {
+    const fetcher = meetingFetcher({
+      artifactsAnswer: () => Response.json({ code: 121001, msg: "internal error" }, { status: 500 }),
+      note: noteAnswer(),
+    });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).rejects.toMatchObject({
+      status: 500,
+    });
+    expect(notePaths(fetcher)).toEqual([]);
+  });
+
+  it("still fails when Feishu refuses the meeting itself, with the code the gateway reports", async () => {
+    const fetcher = meetingFetcher({ meetingAnswer: refusal(403, 121005) });
+
+    const error = await handlers(fetcher)
+      .get_vc_meeting({ meetingId, includeArtifacts: true })
+      .catch((caught: unknown) => caught);
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(
+      serializeRuntimeActionResult({
+        actionId: "feishu.get_vc_meeting",
+        executionId: "fixture-execution",
+        auditPersisted: false,
+        result: toProviderExecutionError(error, "fixture request failed"),
+      }),
+    ).toMatchObject({
+      status: 500,
+      body: {
+        success: false,
+        errorCode: "provider_error",
+        message: "Feishu 121005: no permission",
+        data: { status: 403, details: { providerStatus: 403, providerCode: 121005 } },
+      },
     });
   });
 
