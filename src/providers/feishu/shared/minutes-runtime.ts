@@ -229,18 +229,35 @@ async function getMeeting(input: Record<string, unknown>, request: FeishuJsonReq
   if (input.includeArtifacts !== true) {
     return { meeting };
   }
-  // Feishu answers one half per request: query_mode 0 is the meeting, and
-  // query_mode 1 only its related artifacts, a sibling of `meeting`.
-  const artifacts = await request({
-    path,
-    query: {
-      with_participants: false,
-      query_mode: 1,
-    },
-  });
-  const relatedArtifacts = recordValue(artifacts.related_artifacts);
+  const relatedArtifacts = await readRelatedArtifacts(path, request);
   await fillArtifactsFromNote(meeting, relatedArtifacts, request);
   return { meeting, relatedArtifacts };
+}
+
+/**
+ * Read a meeting's related artifacts, the query_mode 1 half of the meeting request.
+ *
+ * Feishu answers one half per request: query_mode 0 is the meeting, and query_mode 1 only its related
+ * artifacts, a sibling of `meeting`. The caller has already read the meeting, so a refusal of this
+ * half reads as no related artifacts, and the note fallback still runs for every key. Any other
+ * failure propagates.
+ */
+async function readRelatedArtifacts(path: string, request: FeishuJsonRequest): Promise<Record<string, unknown>> {
+  try {
+    const artifacts = await request({
+      path,
+      query: {
+        with_participants: false,
+        query_mode: 1,
+      },
+    });
+    return recordValue(artifacts.related_artifacts);
+  } catch (error) {
+    if (isFeishuRefusal(error)) {
+      return {};
+    }
+    throw error;
+  }
 }
 
 interface NoteArtifactKey {
@@ -255,10 +272,16 @@ const noteArtifactKeys: readonly NoteArtifactKey[] = [
 ];
 
 /**
- * Feishu's answers for a note this caller cannot read: 121002 not supported, 121004 not found,
- * 121005 no permission.
+ * Feishu's video-conference answers for a resource this caller cannot read: 121002 not supported,
+ * 121004 not found, 121005 no permission.
  */
-const feishuNoteUnavailableCodes = new Set([121002, 121004, 121005]);
+const feishuVcUnavailableCodes = new Set([121002, 121004, 121005]);
+
+/** Whether Feishu refused a request for a resource this caller cannot read, or lacks the permission for. */
+function isFeishuRefusal(error: unknown): boolean {
+  const code = feishuProviderErrorCode(error);
+  return code !== null && (feishuVcUnavailableCodes.has(code) || isFeishuScopeMissingCode(code));
+}
 
 /**
  * Fill the related_artifacts tokens Feishu withheld from the meeting's note.
@@ -285,8 +308,7 @@ async function fillArtifactsFromNote(
   try {
     note = recordValue((await request({ path: `/vc/v1/notes/${encode(noteId)}` })).note);
   } catch (error) {
-    const code = feishuProviderErrorCode(error);
-    if (code !== null && (feishuNoteUnavailableCodes.has(code) || isFeishuScopeMissingCode(code))) {
+    if (isFeishuRefusal(error)) {
       return;
     }
     throw error;
