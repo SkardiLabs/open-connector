@@ -117,6 +117,153 @@ describe("Feishu video meeting records", () => {
   });
 });
 
+describe("Feishu video meeting artifacts through the meeting note", () => {
+  const meetingId = "6911188411934433028";
+  const noteArtifacts = [
+    { artifact_type: 1, doc_token: "doxcn_note_from_note" },
+    { artifact_type: 2, doc_token: "doxcn_verbatim_from_note" },
+  ];
+
+  interface MeetingFixture {
+    readonly meeting?: Record<string, unknown>;
+    readonly relatedArtifacts?: Record<string, unknown>;
+    readonly note?: () => Response;
+  }
+
+  // Routes each request the way Feishu would: query_mode 0 is the meeting, query_mode 1 its
+  // related artifacts, and /vc/v1/notes/:note_id the note.
+  function meetingFetcher(fixture: MeetingFixture) {
+    return vi.fn<typeof fetch>(async (...call) => {
+      const url = new URL(requestOf(call).url);
+      if (url.pathname.includes("/vc/v1/notes/")) {
+        return fixture.note!();
+      }
+      const data =
+        url.searchParams.get("query_mode") === "1"
+          ? { related_artifacts: fixture.relatedArtifacts ?? {} }
+          : { meeting: fixture.meeting ?? { id: meetingId, note_id: "note_1" } };
+      return Response.json({ code: 0, msg: "success", data });
+    });
+  }
+
+  function noteAnswer(artifacts: readonly Record<string, unknown>[] = noteArtifacts): () => Response {
+    return () => Response.json({ code: 0, msg: "success", data: { note: { artifacts } } });
+  }
+
+  function notePaths(fetcher: ReturnType<typeof meetingFetcher>): string[] {
+    return fetcher.mock.calls
+      .map((call) => new URL(requestOf(call).url).pathname)
+      .filter((path) => path.includes("/vc/v1/notes/"));
+  }
+
+  it("fills both tokens from one note read when Feishu withholds both keys", async () => {
+    const fetcher = meetingFetcher({ note: noteAnswer() });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toEqual({
+      meeting: { id: meetingId, note_id: "note_1" },
+      relatedArtifacts: { note_doc_token: "doxcn_note_from_note", verbatim_doc_token: "doxcn_verbatim_from_note" },
+    });
+    expect(notePaths(fetcher)).toEqual(["/open-apis/vc/v1/notes/note_1"]);
+  });
+
+  it("fills only the withheld key and keeps an empty string Feishu sent", async () => {
+    const fetcher = meetingFetcher({ relatedArtifacts: { note_doc_token: "" }, note: noteAnswer() });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toMatchObject({
+      relatedArtifacts: { note_doc_token: "", verbatim_doc_token: "doxcn_verbatim_from_note" },
+    });
+  });
+
+  it("does not read the note when Feishu answered both keys", async () => {
+    const fetcher = meetingFetcher({ relatedArtifacts: { note_doc_token: "doxcn_note", verbatim_doc_token: "" } });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toMatchObject({
+      relatedArtifacts: { note_doc_token: "doxcn_note", verbatim_doc_token: "" },
+    });
+    expect(notePaths(fetcher)).toEqual([]);
+  });
+
+  it("does not read a note when the meeting has no note_id", async () => {
+    const fetcher = meetingFetcher({ meeting: { id: meetingId } });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toEqual({
+      meeting: { id: meetingId },
+      relatedArtifacts: {},
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [403, 121005],
+    [404, 121004],
+    [400, 121002],
+    [400, 99991679],
+  ])("leaves the keys absent when the note read answers HTTP %i code %i", async (status, code) => {
+    const fetcher = meetingFetcher({
+      note: () => Response.json({ code, msg: "fixture refusal" }, { status }),
+    });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toEqual({
+      meeting: { id: meetingId, note_id: "note_1" },
+      relatedArtifacts: {},
+    });
+    expect(notePaths(fetcher)).toHaveLength(1);
+  });
+
+  it("fails when the note read fails for any other reason", async () => {
+    const fetcher = meetingFetcher({
+      note: () => Response.json({ code: 121001, msg: "internal error" }, { status: 500 }),
+    });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).rejects.toMatchObject({
+      status: 500,
+    });
+  });
+
+  it("fills nothing from an artifact with an empty doc_token", async () => {
+    const fetcher = meetingFetcher({
+      note: noteAnswer([
+        { artifact_type: 1, doc_token: "" },
+        { artifact_type: 2, doc_token: "doxcn_verbatim_from_note" },
+      ]),
+    });
+
+    await expect(handlers(fetcher).get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toEqual({
+      meeting: { id: meetingId, note_id: "note_1" },
+      relatedArtifacts: { verbatim_doc_token: "doxcn_verbatim_from_note" },
+    });
+  });
+
+  it("reads Lark's note on the Lark host through the same shared code", async () => {
+    const fetcher = meetingFetcher({ note: noteAnswer() });
+    const lark = createFeishuMinutesActionHandlers(
+      createFeishuJsonRequest({
+        openBaseUrl: "https://open.larksuite.com/open-apis",
+        accessToken: "fixture-only",
+        fetcher,
+      }),
+    );
+
+    await expect(lark.get_vc_meeting({ meetingId, includeArtifacts: true })).resolves.toMatchObject({
+      relatedArtifacts: { note_doc_token: "doxcn_note_from_note", verbatim_doc_token: "doxcn_verbatim_from_note" },
+    });
+    const noteUrl = fetcher.mock.calls
+      .map((call) => new URL(requestOf(call).url))
+      .find((url) => url.pathname.includes("/vc/v1/notes/"))!;
+    expect(noteUrl.origin + noteUrl.pathname).toBe("https://open.larksuite.com/open-apis/vc/v1/notes/note_1");
+  });
+
+  it("keeps vc:note:read in the default consent while get_vc_meeting requires only the meeting read", () => {
+    const action = feishuActions.find((candidate) => candidate.name === "get_vc_meeting")!;
+
+    expect(action.requiredScopes).toEqual(["vc:meeting.meetingevent:read"]);
+    for (const provider of [feishuProvider, larkProvider]) {
+      const oauth = provider.auth.find((auth) => auth.type === "oauth2")!;
+      expect(oauth.scopes).toContain("vc:note:read");
+    }
+  });
+});
+
 describe("Feishu video meeting artifact permissions", () => {
   it("keeps the artifact field permissions out of the default consent", () => {
     const action = feishuActions.find((candidate) => candidate.name === "get_vc_meeting")!;

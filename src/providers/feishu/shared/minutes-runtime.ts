@@ -2,6 +2,7 @@ import type { FeishuJsonRequest } from "./client.ts";
 
 import { optionalNumber } from "../../../core/cast.ts";
 import { providerInputError } from "../../provider-runtime.ts";
+import { feishuProviderErrorCode, isFeishuScopeMissingCode } from "./client.ts";
 import { requireFeishuResponseString } from "./response.ts";
 
 interface MinutesActionHandler {
@@ -237,7 +238,66 @@ async function getMeeting(input: Record<string, unknown>, request: FeishuJsonReq
       query_mode: 1,
     },
   });
-  return { meeting, relatedArtifacts: recordValue(artifacts.related_artifacts) };
+  const relatedArtifacts = recordValue(artifacts.related_artifacts);
+  await fillArtifactsFromNote(meeting, relatedArtifacts, request);
+  return { meeting, relatedArtifacts };
+}
+
+interface NoteArtifactKey {
+  readonly key: string;
+  readonly artifactType: number;
+}
+
+/** The related_artifacts keys a meeting note can supply, by the note's artifact_type. */
+const noteArtifactKeys: readonly NoteArtifactKey[] = [
+  { key: "note_doc_token", artifactType: 1 },
+  { key: "verbatim_doc_token", artifactType: 2 },
+];
+
+/**
+ * Feishu's answers for a note this caller cannot read: 121002 not supported, 121004 not found,
+ * 121005 no permission.
+ */
+const feishuNoteUnavailableCodes = new Set([121002, 121004, 121005]);
+
+/**
+ * Fill the related_artifacts tokens Feishu withheld from the meeting's note.
+ *
+ * Feishu omits a token's key when the app lacks its field permission
+ * (vc:meeting.artifact.note:read or vc:meeting.artifact.verbatim:read), which many apps' consoles do
+ * not offer. The meeting's note (GET /vc/v1/notes/:note_id, vc:note:read) lists the same documents as
+ * artifacts of type 1 (notes) and 2 (verbatim), so it fills only the absent keys. An empty string
+ * means permitted but not generated yet, so it is left alone. A note the caller cannot read, or that
+ * does not exist, leaves the keys absent: the meeting itself was read. Any other failure propagates,
+ * so a caller retries instead of recording the meeting as having no documents.
+ */
+async function fillArtifactsFromNote(
+  meeting: Record<string, unknown>,
+  relatedArtifacts: Record<string, unknown>,
+  request: FeishuJsonRequest,
+): Promise<void> {
+  const missing = noteArtifactKeys.filter(({ key }) => !Object.hasOwn(relatedArtifacts, key));
+  const noteId = optionalString(meeting.note_id);
+  if (missing.length === 0 || !noteId) {
+    return;
+  }
+  let note: Record<string, unknown>;
+  try {
+    note = recordValue((await request({ path: `/vc/v1/notes/${encode(noteId)}` })).note);
+  } catch (error) {
+    const code = feishuProviderErrorCode(error);
+    if (code !== null && (feishuNoteUnavailableCodes.has(code) || isFeishuScopeMissingCode(code))) {
+      return;
+    }
+    throw error;
+  }
+  for (const artifact of recordArray(note.artifacts)) {
+    const entry = missing.find(({ artifactType }) => artifactType === Number(artifact.artifact_type));
+    const token = optionalString(artifact.doc_token);
+    if (entry && token) {
+      relatedArtifacts[entry.key] = token;
+    }
+  }
 }
 
 async function getRecording(input: Record<string, unknown>, request: FeishuJsonRequest) {

@@ -73,6 +73,22 @@ const feishuCredentialExpiredErrorCodes = new Set([
 ]);
 const feishuScopeMissingErrorCodes = new Set([10023, 11223, 11229, 11241, 99991672, 99991676, 99991679]);
 
+/**
+ * Feishu's own error code carried by a request error this client raised, or null when there is none.
+ */
+export function feishuProviderErrorCode(error: unknown): number | null {
+  if (!(error instanceof ProviderRequestError)) return null;
+  const code = optionalRecord(error.details)?.providerCode;
+  return typeof code === "number" ? code : null;
+}
+
+/**
+ * Whether a Feishu error code means the app or the user lacks the permission the request needs.
+ */
+export function isFeishuScopeMissingCode(code: number): boolean {
+  return feishuScopeMissingErrorCodes.has(code);
+}
+
 export function createFeishuJsonRequest(input: CreateFeishuJsonRequestInput): FeishuJsonRequest {
   return async (request) => {
     const url = new URL(`${input.openBaseUrl}${request.path}`);
