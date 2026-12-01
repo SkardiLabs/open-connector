@@ -390,7 +390,7 @@ export function createFeishuMinutesActions(service: string): readonly ActionDefi
       name: "get_vc_meeting",
       operationType: "read",
       description:
-        "Get Feishu video meeting metadata and participant data. With includeArtifacts, a second request also returns the meeting's related artifacts: the note and verbatim document tokens, each present only when the connection was granted vc:meeting.artifact.note:read or vc:meeting.artifact.verbatim:read. Those two permissions are not part of the default consent; request them explicitly once the app has them enabled.",
+        "Get Feishu video meeting metadata and participant data. With includeArtifacts, a second request also returns the meeting's related artifacts: the note and verbatim document tokens. Feishu returns each token when the connection was granted vc:meeting.artifact.note:read or vc:meeting.artifact.verbatim:read; those two permissions are not part of the default consent, so request them explicitly once the app has them enabled. A token Feishu withholds for lack of that permission is read from the meeting's note instead, when the connection was granted vc:note:read.",
       requiredScopes: ["vc:meeting.meetingevent:read"],
       // The two artifact permissions (feishuMeetingArtifactScopes) are
       // field-level and stay out of providerPermissions on purpose: that list
