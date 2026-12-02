@@ -67,12 +67,16 @@ async function execute(
 }
 
 describe("Feishu and Lark listing wire failures", () => {
-  it("classifies Feishu document search error 9499 as rate limited", async () => {
-    // HTTP status, code, and message observed in a provider response.
+  it.each([
+    // HTTP status, code and message observed in a document search response.
+    { message: "too many request", status: 429, errorCode: "rate_limited" },
+    // Constructed from the documented Bad Request variant of code 9499.
+    { message: "Bad Request", status: 400, errorCode: "invalid_input" },
+  ])("classifies Feishu error 9499 with message $message as $errorCode", async ({ message, status, errorCode }) => {
     const request = createFeishuJsonRequest({
       openBaseUrl: "https://open.feishu.cn/open-apis",
       accessToken: "fixture-only",
-      fetcher: async () => Response.json({ code: 9499, msg: "too many request" }, { status: 400 }),
+      fetcher: async () => Response.json({ code: 9499, msg: message }, { status: 400 }),
     });
     const result = await createFeishuDocsActionHandlers(request)
       .search_documents({ query: "fixture" })
@@ -88,11 +92,11 @@ describe("Feishu and Lark listing wire failures", () => {
         result,
       }),
     ).toMatchObject({
-      status: 429,
+      status,
       body: {
         success: false,
-        errorCode: "rate_limited",
-        data: { status: 429, details: { providerStatus: 400, providerCode: 9499 } },
+        errorCode,
+        data: { status, details: { providerStatus: 400, providerCode: 9499 } },
       },
     });
   });
