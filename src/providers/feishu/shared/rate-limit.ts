@@ -7,7 +7,7 @@ interface FeishuRateLimitInput {
   readonly details: Record<string, unknown>;
 }
 
-const feishuRateLimitedErrorCodes = new Set([11232, 11233, 11247, 230020, 230047, 99991400, 1000004, 1000005]);
+const feishuRateLimitedErrorCodes = new Set([9499, 11232, 11233, 11247, 230020, 230047, 99991400, 1000004, 1000005]);
 
 /** Keep monthly call exhaustion distinct from Feishu and Lark's short request limits. */
 export function mapFeishuRateLimitError(input: FeishuRateLimitInput): ProviderRequestError | undefined {
