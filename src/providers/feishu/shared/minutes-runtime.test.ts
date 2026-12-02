@@ -117,6 +117,37 @@ describe("Feishu video meeting records", () => {
       meeting_filter: { start_time: { start_time: "2026-11-01T00:00:00Z", end_time: "2026-11-08T00:00:00Z" } },
     });
   });
+
+  it("answers a null page token when Feishu's last page still carries one", async () => {
+    // A real tenant's search answered the token it was sent, and the caller's walk stopped on the
+    // repeat. Feishu sets `has_more: false` on a last page and may leave a token beside it, so the
+    // token alone does not say there is another page.
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json({ code: 0, msg: "success", data: { items: [], has_more: false, page_token: "page_2" } }),
+    );
+
+    await expect(
+      handlers(fetcher).search_vc_meetings({
+        startTime: "2026-11-01T00:00:00Z",
+        endTime: "2026-11-08T00:00:00Z",
+        pageToken: "page_2",
+      }),
+    ).resolves.toEqual({ items: [], hasMore: false, pageToken: null });
+  });
+
+  it("passes the page token on while Feishu says there is more", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        code: 0,
+        msg: "success",
+        data: { items: [{ id: "6911188411934433028" }], has_more: true, page_token: "page_2" },
+      }),
+    );
+
+    await expect(
+      handlers(fetcher).search_vc_meetings({ startTime: "2026-11-01T00:00:00Z", endTime: "2026-11-08T00:00:00Z" }),
+    ).resolves.toEqual({ items: [{ id: "6911188411934433028" }], hasMore: true, pageToken: "page_2" });
+  });
 });
 
 describe("Feishu video meeting artifacts through the meeting note", () => {

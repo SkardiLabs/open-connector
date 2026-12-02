@@ -349,11 +349,18 @@ function requireSearch(query: unknown, filter: Record<string, unknown>, subject:
   }
 }
 
+/**
+ * Shape one search page. `pageToken` is the next page's token only while Feishu says there is one:
+ * `has_more` is Feishu's own end marker, and a last page may still carry a token (a real tenant's
+ * meeting search answered the token it was sent). A caller that pages by the token alone must see
+ * null there, or it asks for the same page again.
+ */
 function normalizePage(data: Record<string, unknown>) {
+  const hasMore = data.has_more === true;
   return {
     items: recordArray(data.items),
-    hasMore: data.has_more === true,
-    pageToken: optionalString(data.page_token) ?? null,
+    hasMore,
+    pageToken: hasMore ? (optionalString(data.page_token) ?? null) : null,
   };
 }
 
