@@ -240,13 +240,15 @@ async function feishuApiRequest(input: FeishuApiRequestInput): Promise<Record<st
 
   const code = envelope.code;
   if (!response.ok || code !== 0) {
-    const message = optionalString(envelope.msg) ?? `Feishu request failed (HTTP ${response.status}).`;
+    const providerMessage = optionalString(envelope.msg);
+    const message = providerMessage ?? `Feishu request failed (HTTP ${response.status}).`;
     const detailedMessage = code ? `Feishu ${code}: ${message}` : message;
     const authorizationFailed = feishuCredentialErrorCodes.has(code) || feishuScopeErrorCodes.has(code);
     if (!authorizationFailed) {
       const rateLimitError = mapFeishuRateLimitError({
         response,
         providerCode: code,
+        providerMessage,
         message: detailedMessage,
         details: { providerStatus: response.status, providerCode: code },
       });

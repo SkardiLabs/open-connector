@@ -292,6 +292,7 @@ function normalizeFeishuError(input: {
   const rateLimitError = mapFeishuRateLimitError({
     response: input.response,
     providerCode: code,
+    providerMessage,
     message: detailedMessage,
     details: errorData,
   });
