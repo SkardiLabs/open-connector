@@ -1136,7 +1136,7 @@ function mapDropboxMetadata(value: unknown) {
   const record = asObject(value);
   return {
     tag: resolveDropboxMetadataTag(record),
-    name: optionalString(record.name) ?? "",
+    name: optionalRawString(record.name) ?? "",
     id: optionalString(record.id) ?? null,
     pathDisplay: optionalRawString(record.path_display) ?? null,
     pathLower: optionalRawString(record.path_lower) ?? null,

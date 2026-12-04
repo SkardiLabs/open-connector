@@ -441,9 +441,10 @@ describe("Dropbox shared namespaces", () => {
   });
 
   it("roots listing, continuation, metadata, ACL reads, and download to the same unmounted namespace", async () => {
-    const path = "/资料/plan.pdf ";
+    const name = " plan.pdf ";
+    const path = `/资料/${name}`;
     const pathRoot = { kind: "namespace_id", namespaceId: "1234" };
-    const file = { ".tag": "file", id: "id:plan", name: "plan.pdf", path_lower: path, size: 1 };
+    const file = { ".tag": "file", id: "id:plan", name, path_display: path, path_lower: path, size: 1 };
     const members = { users: [], groups: [], invitees: [] };
     const bytes = new Uint8Array([42]);
     const requests = stubResponses([
@@ -454,12 +455,12 @@ describe("Dropbox shared namespaces", () => {
       Response.json(members),
       Response.json({ ...members, cursor: "next-folder-members" }),
       Response.json(members),
-      dropboxDownloadResponse(bytes, { ".tag": "file", id: "id:plan", name: "plan.pdf", size: 1 }),
+      dropboxDownloadResponse(bytes, file),
     ]);
     const { store, create } = createTransitFileStore(1024);
     expect(await executeDropboxAction("list_folder", { path: "", pathRoot })).toMatchObject({
       ok: true,
-      output: { entries: [{ pathLower: path }], cursor: "next", hasMore: true },
+      output: { entries: [{ name, pathDisplay: path, pathLower: path }], cursor: "next", hasMore: true },
     });
     expect(await executeDropboxAction("list_folder_continue", { cursor: "next", pathRoot })).toMatchObject({
       ok: true,
@@ -467,7 +468,7 @@ describe("Dropbox shared namespaces", () => {
     });
     expect(await executeDropboxAction("get_metadata", { path, pathRoot })).toMatchObject({
       ok: true,
-      output: { metadata: { id: "id:plan", pathLower: path } },
+      output: { metadata: { id: "id:plan", name, pathDisplay: path, pathLower: path } },
     });
     expect(await executeDropboxAction("list_file_members", { file: path, pathRoot })).toMatchObject({ ok: true });
     expect(
