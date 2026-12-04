@@ -68,6 +68,11 @@ type SharedLinkFileArg = {
   path?: string;
 };
 
+interface DropboxDownloadExpectation {
+  fileId: string;
+  revision?: string;
+}
+
 export const dropboxActionHandlers: ProviderActionHandlers<"dropbox", ActionHandler> = {
   get_current_account(_input, { accessToken, fetcher }) {
     return getCurrentAccount(accessToken, fetcher);
@@ -516,7 +521,10 @@ async function downloadReceivedFile(input: Record<string, unknown>, context: Act
   const pathRoot = dropboxPathRoot(input.pathRoot);
   const url = await resolveReceivedFileLink(fileId, context, pathRoot);
   const response = await requestSharedLinkFile({ url }, context, pathRoot, true);
-  return storeDropboxDownload(input, response, transitFiles, "download_received_file", fileId);
+  return storeDropboxDownload(input, response, transitFiles, "download_received_file", {
+    fileId,
+    revision: optionalRawString(input.expectedRevision),
+  });
 }
 
 async function getReceivedFileMetadata(input: Record<string, unknown>, context: ActionContext) {
@@ -898,7 +906,7 @@ async function storeDropboxDownload(
   response: Response,
   transitFiles: TransitFileWriter,
   actionName: "download_file" | "get_shared_link_file" | "download_received_file",
-  expectedFileId?: string,
+  expected?: DropboxDownloadExpectation,
 ): Promise<unknown> {
   const normalizedMetadata = mapDropboxMetadata(parseDropboxApiResultHeader(response));
   if (normalizedMetadata.tag !== "file") {
@@ -909,9 +917,13 @@ async function storeDropboxDownload(
   if (!fileId) {
     throw new ProviderRequestError(502, "dropbox download metadata is missing file id");
   }
-  if (expectedFileId !== undefined && fileId !== expectedFileId) {
+  if (expected && fileId !== expected.fileId) {
     await response.body?.cancel();
     throw providerResponseError("dropbox shared link yielded a different file");
+  }
+  if (expected?.revision !== undefined && normalizedMetadata.rev !== expected.revision) {
+    await response.body?.cancel();
+    throw providerResponseError("dropbox received file revision does not match the requested revision");
   }
   const remoteName = normalizedMetadata.name;
   if (!remoteName) {

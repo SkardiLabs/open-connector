@@ -579,7 +579,11 @@ describe("Dropbox received file reads", () => {
         metadata: { ...file, rev: "live-revision", serverModified: "2026-11-25T14:39:00Z", sizeBytes: 1 },
       },
     });
-    const download = await executeDropboxAction("download_received_file", input, store);
+    const download = await executeDropboxAction(
+      "download_received_file",
+      { ...input, expectedRevision: "live-revision" },
+      store,
+    );
     expect(download).toMatchObject({ ok: true, output: { fileId: file.id, sizeBytes: 1 } });
     expect(JSON.stringify(download)).not.toContain(preview);
     expect(new Uint8Array(await create.mock.calls[0]![0].arrayBuffer())).toEqual(bytes);
@@ -610,6 +614,25 @@ describe("Dropbox received file reads", () => {
     expect(await executeDropboxAction("download_received_file", input, store)).toMatchObject({
       ok: false,
       error: { code: "provider_error" },
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each(["new-revision", undefined])("stores no bytes when the returned revision is %s", async (rev) => {
+    stubResponses([
+      Response.json(sharingMetadata),
+      dropboxDownloadResponse(new Uint8Array([42]), { ...linkMetadata, rev }),
+    ]);
+    const { store, create } = createTransitFileStore(1024);
+    expect(
+      await executeDropboxAction(
+        "download_received_file",
+        { fileId: file.id, expectedRevision: "live-revision" },
+        store,
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: { message: "dropbox received file revision does not match the requested revision" },
     });
     expect(create).not.toHaveBeenCalled();
   });

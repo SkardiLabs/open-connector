@@ -448,6 +448,7 @@ const downloadReceivedFileInputSchema = s.object(
   {
     fileId: receivedFileIdSchema,
     fileName: nonEmptyString("Optional file name to use for the local transit file."),
+    expectedRevision: nonEmptyString("Require this Dropbox revision before storing the download."),
     pathRoot: pathRootSchema,
   },
   { required: ["fileId"], description: "Download a received file using its current Dropbox sharing metadata." },
