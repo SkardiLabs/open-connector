@@ -69,6 +69,22 @@ function nullableInteger(description: string) {
 
 const pathLikeField = textSchema("A Dropbox path, file ID, revision ID, or namespace-relative path.");
 
+const namespaceIdSchema = s.string({
+  description: "The Dropbox namespace ID returned by account or sharing metadata.",
+  pattern: "^[-_0-9A-Za-z:]+$",
+});
+
+const pathRootSchema = s.union(
+  [
+    s.requiredObject("Use the account's home namespace.", { kind: s.literal("home") }),
+    s.requiredObject("Use the account's current root or an accessible namespace.", {
+      kind: s.stringEnum(["root", "namespace_id"]),
+      namespaceId: namespaceIdSchema,
+    }),
+  ],
+  { description: "Dropbox namespace for this request. Reuse it on requests that continue the same cursor." },
+);
+
 const dropboxMetadataSchema = s.object(
   {
     tag: textSchema("The Dropbox metadata tag such as file, folder, or deleted."),
@@ -156,9 +172,64 @@ const currentAccountOutputSchema = s.object(
   },
 );
 
+const pathRootsOutputSchema = s.requiredObject("The account's Dropbox namespace roots.", {
+  kind: s.stringEnum(["user", "team"]),
+  homeNamespaceId: namespaceIdSchema,
+  rootNamespaceId: namespaceIdSchema,
+  homePath: s.nullableString("The user's home path relative to Team Space, when returned by Dropbox."),
+});
+
+function shareListInputSchema(maximum: number) {
+  return s.object({
+    pathRoot: pathRootSchema,
+    limit: s.integer({
+      description: "The maximum number of shares to request per page.",
+      minimum: 1,
+      maximum,
+    }),
+  });
+}
+
+const shareListContinueInputSchema = s.object(
+  {
+    cursor: nonEmptyString("The cursor returned by the same Dropbox sharing action."),
+    pathRoot: pathRootSchema,
+  },
+  { required: ["cursor"] },
+);
+
+const shareCursorSchema = s.nullableString("The cursor for continuing this share listing, or null at the end.");
+
+const sharedFoldersOutputSchema = s.requiredObject("A page of Dropbox folder shares.", {
+  entries: s.array(
+    s.requiredObject("An accessible Dropbox folder share.", {
+      sharedFolderId: namespaceIdSchema,
+      folderId: s.nullableString("The file-system folder ID, when present."),
+      name: nonEmptyString("The shared folder name."),
+      pathLower: s.nullableString("The lower-case mount path, or null when the folder is not mounted."),
+      isTeamFolder: s.boolean({ description: "Whether this is a team folder." }),
+      isInsideTeamFolder: s.boolean({ description: "Whether this share is within a team folder." }),
+    }),
+  ),
+  cursor: shareCursorSchema,
+});
+
+const receivedFilesOutputSchema = s.requiredObject("A page of Dropbox files shared with the current account.", {
+  entries: s.array(
+    s.requiredObject("A Dropbox file share, identified separately from its file metadata.", {
+      id: nonEmptyString("The Dropbox file ID."),
+      name: nonEmptyString("The shared file name."),
+      pathLower: s.nullableString("The lower-case path of the file, when present."),
+      parentSharedFolderId: s.nullableString("The parent share's ID, when present."),
+    }),
+  ),
+  cursor: shareCursorSchema,
+});
+
 const listFolderInputSchema = s.object(
   {
     path: textSchema("The folder path to list. Leave empty or omit it to list the root folder."),
+    pathRoot: pathRootSchema,
     recursive: s.boolean({
       description: "Whether to list subfolders recursively.",
     }),
@@ -185,6 +256,7 @@ const listFolderInputSchema = s.object(
 const listFolderContinueInputSchema = s.object(
   {
     cursor: nonEmptyString("The cursor returned by a previous Dropbox folder listing."),
+    pathRoot: pathRootSchema,
   },
   {
     description: "Input payload for continuing a Dropbox folder listing.",
@@ -211,6 +283,7 @@ const listFolderOutputSchema = s.object(
 const listFileMembersInputSchema = s.object(
   {
     file: nonEmptyString("The Dropbox file ID or path whose members should be listed."),
+    pathRoot: pathRootSchema,
     includeInherited: s.boolean({
       description: "Include members whose access is inherited from a parent shared folder.",
       default: true,
@@ -230,6 +303,7 @@ const listFileMembersInputSchema = s.object(
 const listFileMembersContinueInputSchema = s.object(
   {
     cursor: nonEmptyString("The cursor returned by a previous file-member listing."),
+    pathRoot: pathRootSchema,
   },
   {
     description: "Input payload for continuing a Dropbox file-member listing.",
@@ -241,6 +315,7 @@ const listFolderMembersInputSchema = s.object(
   {
     sharedFolderId: nonEmptyString("The ID of the shared folder whose members should be listed."),
     path: nonEmptyString("Optional folder path; provide it to include access inherited from parent shared folders."),
+    pathRoot: pathRootSchema,
     limit: s.integer({
       description: "The maximum number of users, groups, and invitees to return per page.",
       minimum: 1,
@@ -257,6 +332,7 @@ const listFolderMembersInputSchema = s.object(
 const listFolderMembersContinueInputSchema = s.object(
   {
     cursor: nonEmptyString("The cursor returned by a previous folder-member listing."),
+    pathRoot: pathRootSchema,
   },
   {
     description: "Input payload for continuing a Dropbox folder-member listing.",
@@ -312,6 +388,7 @@ const listFolderMembersOutputSchema = s.object(
 const getMetadataInputSchema = s.object(
   {
     path: pathLikeField,
+    pathRoot: pathRootSchema,
     includeDeleted: s.boolean({
       description: "Whether deleted metadata is allowed.",
     }),
@@ -338,12 +415,42 @@ const metadataResultSchema = s.object(
 const downloadFileInputSchema = s.object(
   {
     path: textSchema("The Dropbox file path, file ID, or revision ID to download."),
+    pathRoot: pathRootSchema,
     fileName: nonEmptyString("Optional file name to use for the local transit file."),
   },
   {
     description: "Input payload for downloading a Dropbox file into transit storage.",
     required: ["path"],
   },
+);
+
+const receivedFileIdSchema = s.string({
+  description: "The received file ID returned by Dropbox sharing.",
+  pattern: "^id:.+$",
+});
+
+const receivedFileMetadataInputSchema = s.object(
+  { fileId: receivedFileIdSchema, pathRoot: pathRootSchema },
+  { required: ["fileId"], description: "Look up the current revision of a received Dropbox file." },
+);
+
+const receivedFileMetadataOutputSchema = s.requiredObject("Metadata for an unmounted received Dropbox file.", {
+  metadata: s.requiredObject("The received file's current revision.", {
+    id: receivedFileIdSchema,
+    name: textSchema("The file name."),
+    rev: nonEmptyString("The Dropbox file revision."),
+    serverModified: s.dateTime("The server-side modification timestamp."),
+    sizeBytes: s.nonNegativeInteger("The file size in bytes."),
+  }),
+});
+
+const downloadReceivedFileInputSchema = s.object(
+  {
+    fileId: receivedFileIdSchema,
+    fileName: nonEmptyString("Optional file name to use for the local transit file."),
+    pathRoot: pathRootSchema,
+  },
+  { required: ["fileId"], description: "Download a received file using its current Dropbox sharing metadata." },
 );
 
 const downloadFileOutputSchema = s.requiredObject("A Dropbox file downloaded into local transit storage.", {
@@ -816,6 +923,15 @@ export const dropboxActions: ActionDefinition[] = [
     outputSchema: currentAccountOutputSchema,
   }),
   defineProviderAction(service, {
+    name: "get_path_roots",
+    operationType: "read",
+    description: "Get the current account's home and root namespaces, including the home path in Team Space.",
+    requiredScopes: [dropboxProviderScopes.accountInfoRead],
+    providerPermissions: [dropboxProviderScopes.accountInfoRead],
+    inputSchema: emptyInputSchema,
+    outputSchema: pathRootsOutputSchema,
+  }),
+  defineProviderAction(service, {
     name: "list_folder",
     operationType: "read",
     description: "List files and folders inside one Dropbox folder.",
@@ -832,6 +948,60 @@ export const dropboxActions: ActionDefinition[] = [
     providerPermissions: [dropboxProviderScopes.filesMetadataRead],
     inputSchema: listFolderContinueInputSchema,
     outputSchema: listFolderOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "list_folders",
+    operationType: "read",
+    description: "List the shared folders the authenticated Dropbox account can access.",
+    requiredScopes: [dropboxProviderScopes.sharingRead],
+    providerPermissions: [dropboxProviderScopes.sharingRead],
+    inputSchema: shareListInputSchema(1000),
+    outputSchema: sharedFoldersOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "list_folders_continue",
+    operationType: "read",
+    description: "Continue listing the account's shared folders until the returned cursor is null.",
+    requiredScopes: [dropboxProviderScopes.sharingRead],
+    providerPermissions: [dropboxProviderScopes.sharingRead],
+    inputSchema: shareListContinueInputSchema,
+    outputSchema: sharedFoldersOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "list_mountable_folders",
+    operationType: "read",
+    description: "List shared Dropbox folders the account can mount or unmount.",
+    requiredScopes: [dropboxProviderScopes.sharingRead],
+    providerPermissions: [dropboxProviderScopes.sharingRead],
+    inputSchema: shareListInputSchema(1000),
+    outputSchema: sharedFoldersOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "list_mountable_folders_continue",
+    operationType: "read",
+    description: "Continue listing the account's mountable and unmountable folders until the returned cursor is null.",
+    requiredScopes: [dropboxProviderScopes.sharingRead],
+    providerPermissions: [dropboxProviderScopes.sharingRead],
+    inputSchema: shareListContinueInputSchema,
+    outputSchema: sharedFoldersOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "list_received_files",
+    operationType: "read",
+    description: "List Dropbox files shared with the authenticated account.",
+    requiredScopes: [dropboxProviderScopes.sharingRead],
+    providerPermissions: [dropboxProviderScopes.sharingRead],
+    inputSchema: shareListInputSchema(300),
+    outputSchema: receivedFilesOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "list_received_files_continue",
+    operationType: "read",
+    description: "Continue listing shared files received by the account until the returned cursor is null.",
+    requiredScopes: [dropboxProviderScopes.sharingRead],
+    providerPermissions: [dropboxProviderScopes.sharingRead],
+    inputSchema: shareListContinueInputSchema,
+    outputSchema: receivedFilesOutputSchema,
   }),
   defineProviderAction(service, {
     name: "list_file_members",
@@ -880,12 +1050,30 @@ export const dropboxActions: ActionDefinition[] = [
     outputSchema: metadataResultSchema,
   }),
   defineProviderAction(service, {
+    name: "get_received_file_metadata",
+    operationType: "read",
+    description: "Get the current revision and size of a Dropbox file shared with the account.",
+    requiredScopes: [dropboxProviderScopes.sharingRead],
+    providerPermissions: [dropboxProviderScopes.sharingRead],
+    inputSchema: receivedFileMetadataInputSchema,
+    outputSchema: receivedFileMetadataOutputSchema,
+  }),
+  defineProviderAction(service, {
     name: "download_file",
     operationType: "read",
     description: "Download one Dropbox file into local transit file storage.",
     requiredScopes: [dropboxProviderScopes.filesContentRead],
     providerPermissions: [dropboxProviderScopes.filesContentRead],
     inputSchema: downloadFileInputSchema,
+    outputSchema: downloadFileOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "download_received_file",
+    operationType: "read",
+    description: "Download an unmounted received Dropbox file into local transit file storage by its file ID.",
+    requiredScopes: [dropboxProviderScopes.sharingRead],
+    providerPermissions: [dropboxProviderScopes.sharingRead],
+    inputSchema: downloadReceivedFileInputSchema,
     outputSchema: downloadFileOutputSchema,
   }),
   defineProviderAction(service, {

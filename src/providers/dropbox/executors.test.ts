@@ -11,6 +11,7 @@ interface CapturedRequest {
   authorization: string | null;
   apiArg: Record<string, unknown>;
   rawApiArg: string | null;
+  pathRoot: string | null;
   body: unknown;
 }
 
@@ -94,6 +95,7 @@ describe("Dropbox transit downloads", () => {
     });
     expect(requests[0]?.url.pathname).toBe("/2/files/download");
     expect(requests[0]?.authorization).toBe("Bearer dropbox-access-token");
+    expect(requests[0]?.pathRoot).toBeNull();
     expect(requests[0]?.apiArg).toEqual({ path: "/document.pdf" });
     expect(create).toHaveBeenCalledOnce();
     expect(new Uint8Array(await create.mock.calls[0]![0].arrayBuffer())).toEqual(content);
@@ -353,6 +355,297 @@ describe("Dropbox membership", () => {
   });
 });
 
+describe("Dropbox shared namespaces", () => {
+  it.each([
+    [
+      { ".tag": "user", home_namespace_id: "11", root_namespace_id: "11" },
+      { kind: "user", rootNamespaceId: "11", homePath: null },
+    ],
+    [
+      { ".tag": "team", home_namespace_id: "11", root_namespace_id: "22", home_path: "/Member" },
+      { kind: "team", rootNamespaceId: "22", homePath: "/Member" },
+    ],
+  ])("gets the account's root coordinates for %j", async (rootInfo, expected) => {
+    const requests = stubResponses([Response.json({ root_info: rootInfo })]);
+    expect(await executeDropboxAction("get_path_roots", {})).toEqual({
+      ok: true,
+      output: { ...expected, homeNamespaceId: "11" },
+    });
+    expect(requests[0]?.url.pathname).toBe("/2/users/get_current_account");
+    expect(requests[0]?.pathRoot).toBeNull();
+  });
+
+  it.each([
+    {
+      action: "list_folders",
+      next: "list_folders_continue",
+      raw: {
+        shared_folder_id: "1234",
+        folder_id: "id:folder",
+        name: "Mounted",
+        is_team_folder: false,
+        is_inside_team_folder: true,
+        path_lower: "/mounted",
+      },
+      normalized: {
+        sharedFolderId: "1234",
+        folderId: "id:folder",
+        name: "Mounted",
+        isTeamFolder: false,
+        isInsideTeamFolder: true,
+        pathLower: "/mounted",
+      },
+    },
+    {
+      action: "list_mountable_folders",
+      next: "list_mountable_folders_continue",
+      raw: { shared_folder_id: "7890", name: "Unmounted", is_team_folder: false, is_inside_team_folder: false },
+      normalized: {
+        sharedFolderId: "7890",
+        folderId: null,
+        name: "Unmounted",
+        isTeamFolder: false,
+        isInsideTeamFolder: false,
+        pathLower: null,
+      },
+    },
+    {
+      action: "list_received_files",
+      next: "list_received_files_continue",
+      raw: {
+        id: "id:received",
+        name: "plan.pdf",
+        parent_shared_folder_id: "1234",
+        preview_url: "https://www.dropbox.com/scl/fi/private-fixture",
+      },
+      normalized: { id: "id:received", name: "plan.pdf", pathLower: null, parentSharedFolderId: "1234" },
+    },
+  ])("makes the initial and correct continuation calls for $action", async ({ action, next, raw, normalized }) => {
+    const requests = stubResponses([
+      Response.json({ entries: [raw], cursor: "opaque_cursor" }),
+      Response.json({ entries: [] }),
+    ]);
+    const pathRoot = { kind: "root", namespaceId: "22" };
+    expect(await executeDropboxAction(action, { limit: 1, pathRoot })).toEqual({
+      ok: true,
+      output: { entries: [normalized], cursor: "opaque_cursor" },
+    });
+    expect(await executeDropboxAction(next, { cursor: "opaque_cursor", pathRoot })).toEqual({
+      ok: true,
+      output: { entries: [], cursor: null },
+    });
+    expect(requests.map(({ url, pathRoot, body }) => [url.pathname, pathRoot, body])).toEqual([
+      [`/2/sharing/${action}`, '{".tag":"root","root":"22"}', { limit: 1 }],
+      [`/2/sharing/${action}/continue`, '{".tag":"root","root":"22"}', { cursor: "opaque_cursor" }],
+    ]);
+  });
+
+  it("roots listing, continuation, metadata, ACL reads, and download to the same unmounted namespace", async () => {
+    const path = "/资料/plan.pdf ";
+    const pathRoot = { kind: "namespace_id", namespaceId: "1234" };
+    const file = { ".tag": "file", id: "id:plan", name: "plan.pdf", path_lower: path, size: 1 };
+    const members = { users: [], groups: [], invitees: [] };
+    const bytes = new Uint8Array([42]);
+    const requests = stubResponses([
+      Response.json({ entries: [file], has_more: true, cursor: "next" }),
+      Response.json({ entries: [], has_more: false, cursor: "done" }),
+      Response.json(file),
+      Response.json({ ...members, cursor: "next-members" }),
+      Response.json(members),
+      Response.json({ ...members, cursor: "next-folder-members" }),
+      Response.json(members),
+      dropboxDownloadResponse(bytes, { ".tag": "file", id: "id:plan", name: "plan.pdf", size: 1 }),
+    ]);
+    const { store, create } = createTransitFileStore(1024);
+    expect(await executeDropboxAction("list_folder", { path: "", pathRoot })).toMatchObject({
+      ok: true,
+      output: { entries: [{ pathLower: path }], cursor: "next", hasMore: true },
+    });
+    expect(await executeDropboxAction("list_folder_continue", { cursor: "next", pathRoot })).toMatchObject({
+      ok: true,
+      output: { entries: [], cursor: "done", hasMore: false },
+    });
+    expect(await executeDropboxAction("get_metadata", { path, pathRoot })).toMatchObject({
+      ok: true,
+      output: { metadata: { id: "id:plan", pathLower: path } },
+    });
+    expect(await executeDropboxAction("list_file_members", { file: path, pathRoot })).toMatchObject({ ok: true });
+    expect(
+      await executeDropboxAction("list_file_members_continue", { cursor: "next-members", pathRoot }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await executeDropboxAction("list_folder_members", { sharedFolderId: "1234", path: "ns:1234", pathRoot }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await executeDropboxAction("list_folder_members_continue", { cursor: "next-folder-members", pathRoot }),
+    ).toMatchObject({ ok: true });
+    expect(await executeDropboxAction("download_file", { path, pathRoot }, store)).toMatchObject({
+      ok: true,
+      output: { fileId: "id:plan" },
+    });
+    expect(requests.map((request) => request.pathRoot)).toEqual(
+      Array(8).fill('{".tag":"namespace_id","namespace_id":"1234"}'),
+    );
+    expect(requests.map((request) => request.body)).toEqual([
+      { path: "" },
+      { cursor: "next" },
+      { path },
+      { file: path },
+      { cursor: "next-members" },
+      { shared_folder_id: "1234", path: "ns:1234" },
+      { cursor: "next-folder-members" },
+      null,
+    ]);
+    expect(requests[7]?.apiArg).toEqual({ path });
+    expect(new Uint8Array(await create.mock.calls[0]![0].arrayBuffer())).toEqual(bytes);
+  });
+
+  it.each([
+    ["list_folders", {}, {}],
+    ["list_folders_continue", { cursor: "next" }, { entries: [{}] }],
+    ["list_received_files", {}, { entries: [], cursor: 17 }],
+    ["list_received_files_continue", { cursor: "next" }, { entries: [], cursor: "" }],
+    ["list_folder", { pathRoot: { kind: "home" } }, { entries: [], cursor: "done" }],
+    [
+      "list_folder",
+      { pathRoot: { kind: "home" } },
+      { entries: [{ ".tag": "file", name: "Missing ID" }], cursor: "done", has_more: false },
+    ],
+    ["list_folder_continue", { cursor: "next", pathRoot: { kind: "home" } }, { cursor: "done", has_more: false }],
+  ] as const)("rejects a malformed page for %s", async (action, input, payload) => {
+    stubResponses([Response.json(payload)]);
+    expect(await executeDropboxAction(action, input)).toMatchObject({
+      ok: false,
+      error: { code: "provider_error", details: { status: 502 } },
+    });
+  });
+
+  it("preserves the upstream invalid-root response on continuation", async () => {
+    const body = { error: { ".tag": "invalid_root", invalid_root: { ".tag": "team", root_namespace_id: "44" } } };
+    stubResponses([Response.json(body, { status: 422 })]);
+    expect(
+      await executeDropboxAction("list_folder_continue", {
+        cursor: "next",
+        pathRoot: { kind: "root", namespaceId: "22" },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { details: { status: 422, details: { upstreamStatus: 422, body } } },
+    });
+  });
+
+  it("rejects invalid root combinations and unsupported page limits before dispatch", async () => {
+    const requests = stubResponses([]);
+    for (const [action, input] of [
+      ["get_metadata", { path: "/doc", pathRoot: { kind: "root" } }],
+      ["list_folder", { pathRoot: { kind: "home", namespaceId: "44" } }],
+      ["list_folder", { pathRoot: { kind: "namespace_id", namespaceId: "44\r\n" } }],
+      ["list_received_files", { limit: 301 }],
+      ["list_folders", { limit: 1001 }],
+    ] as const) {
+      expect(await executeDropboxAction(action, input)).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+    }
+    expect(requests).toEqual([]);
+  });
+});
+
+describe("Dropbox received file reads", () => {
+  const file = { id: "id:received", name: "plan.pdf" };
+  const preview = "https://www.dropbox.com/scl/fi/private-fixture?rlkey=fixture";
+  const sharingMetadata = { ...file, preview_url: preview };
+  const linkMetadata = {
+    ...file,
+    ".tag": "file",
+    rev: "live-revision",
+    server_modified: "2026-11-25T14:39:00Z",
+    size: 1,
+    url: preview,
+  };
+
+  it("reads the revision and downloads bytes through Dropbox without exposing the preview link", async () => {
+    const bytes = new Uint8Array([42]);
+    const requests = stubResponses([
+      Response.json(sharingMetadata),
+      Response.json(linkMetadata),
+      Response.json(sharingMetadata),
+      dropboxDownloadResponse(bytes, linkMetadata),
+    ]);
+    const { store, create } = createTransitFileStore(1024);
+    const pathRoot = { kind: "home" };
+    const input = { fileId: file.id, pathRoot };
+    expect(await executeDropboxAction("get_received_file_metadata", input)).toEqual({
+      ok: true,
+      output: {
+        metadata: { ...file, rev: "live-revision", serverModified: "2026-11-25T14:39:00Z", sizeBytes: 1 },
+      },
+    });
+    const download = await executeDropboxAction("download_received_file", input, store);
+    expect(download).toMatchObject({ ok: true, output: { fileId: file.id, sizeBytes: 1 } });
+    expect(JSON.stringify(download)).not.toContain(preview);
+    expect(new Uint8Array(await create.mock.calls[0]![0].arrayBuffer())).toEqual(bytes);
+    expect(requests.map(({ url, pathRoot }) => [url.href, pathRoot])).toEqual([
+      ["https://api.dropboxapi.com/2/sharing/get_file_metadata", '{".tag":"home"}'],
+      ["https://api.dropboxapi.com/2/sharing/get_shared_link_metadata", '{".tag":"home"}'],
+      ["https://api.dropboxapi.com/2/sharing/get_file_metadata", '{".tag":"home"}'],
+      ["https://content.dropboxapi.com/2/sharing/get_shared_link_file", '{".tag":"home"}'],
+    ]);
+    expect(requests[0]?.body).toEqual({ file: file.id });
+    expect(requests[1]?.body).toEqual({ url: preview });
+    expect(requests[3]?.apiArg).toEqual({ url: preview });
+  });
+
+  it("rejects a different or omitted link identity and stores no bytes", async () => {
+    stubResponses([
+      Response.json(sharingMetadata),
+      Response.json({ ...linkMetadata, id: undefined }),
+      Response.json(sharingMetadata),
+      dropboxDownloadResponse(new Uint8Array([42]), { ...linkMetadata, id: "id:different" }),
+    ]);
+    const { store, create } = createTransitFileStore(1024);
+    const input = { fileId: file.id };
+    expect(await executeDropboxAction("get_received_file_metadata", input)).toMatchObject({
+      ok: false,
+      error: { code: "provider_error" },
+    });
+    expect(await executeDropboxAction("download_received_file", input, store)).toMatchObject({
+      ok: false,
+      error: { code: "provider_error" },
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("uses the transit limit and redacts provider errors that echo a preview link", async () => {
+    stubResponses([
+      Response.json(sharingMetadata),
+      dropboxDownloadResponse(new Uint8Array([42]), { ...linkMetadata, size: 3 }),
+      Response.json(sharingMetadata),
+      Response.json(
+        { error_summary: preview, error: { ".tag": "shared_link_access_denied", link: preview } },
+        { status: 409 },
+      ),
+    ]);
+    const { store, create } = createTransitFileStore(2);
+    const input = { fileId: file.id };
+    expect(await executeDropboxAction("download_received_file", input, store)).toMatchObject({
+      ok: false,
+      error: { details: { status: 413 } },
+    });
+    const refused = await executeDropboxAction("download_received_file", input, store);
+    expect(refused).toMatchObject({
+      ok: false,
+      error: {
+        message: "shared_link_access_denied",
+        details: {
+          status: 409,
+          details: { upstreamStatus: 409, body: { error: { ".tag": "shared_link_access_denied" } } },
+        },
+      },
+    });
+    expect(JSON.stringify(refused)).not.toContain(preview);
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
 function dropboxDownloadResponse(content: Uint8Array, metadata: Record<string, unknown>): Response {
   return new Response(Uint8Array.from(content), {
     headers: {
@@ -371,6 +664,7 @@ function stubResponses(responses: Response[]): CapturedRequest[] {
       authorization: request.headers.get("authorization"),
       apiArg: JSON.parse(request.headers.get("dropbox-api-arg") ?? "{}") as Record<string, unknown>,
       rawApiArg: request.headers.get("dropbox-api-arg"),
+      pathRoot: request.headers.get("dropbox-api-path-root"),
       body: request.body === null ? null : await request.json(),
     });
     const response = responses.shift();
@@ -409,16 +703,7 @@ function createTransitFileStore(maxBytes: number): {
 }
 
 async function executeDropboxAction(
-  actionName:
-    | "download_file"
-    | "get_shared_link_file"
-    | "list_file_members"
-    | "list_file_members_continue"
-    | "list_folder_members"
-    | "list_folder_members_continue"
-    | "list_folder"
-    | "list_folder_continue"
-    | "get_metadata",
+  actionName: string,
   input: Record<string, unknown>,
   transitFiles?: TransitFileStore,
 ) {
