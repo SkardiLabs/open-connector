@@ -455,7 +455,7 @@ describe("Dropbox shared namespaces", () => {
       Response.json(members),
       Response.json({ ...members, cursor: "next-folder-members" }),
       Response.json(members),
-      dropboxDownloadResponse(bytes, file),
+      dropboxDownloadResponse(bytes, { ".tag": "file", id: "id:plan", name, size: 1 }),
     ]);
     const { store, create } = createTransitFileStore(1024);
     expect(await executeDropboxAction("list_folder", { path: "", pathRoot })).toMatchObject({
@@ -482,7 +482,7 @@ describe("Dropbox shared namespaces", () => {
     ).toMatchObject({ ok: true });
     expect(await executeDropboxAction("download_file", { path, pathRoot }, store)).toMatchObject({
       ok: true,
-      output: { fileId: "id:plan" },
+      output: { fileId: "id:plan", name },
     });
     expect(requests.map((request) => request.pathRoot)).toEqual(
       Array(8).fill('{".tag":"namespace_id","namespace_id":"1234"}'),
