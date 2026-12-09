@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCatalogStore } from "../catalog-store.ts";
 import { ConnectionService } from "../connection-service.ts";
+import { provider as microsoftTeamsProvider } from "../providers/microsoft_teams/definition.ts";
 import { provider as slackProvider } from "../providers/slack/definition.ts";
 import { provider as slackbotProvider } from "../providers/slackbot/definition.ts";
 import { executors as slackbotExecutors } from "../providers/slackbot/executors.ts";
@@ -1591,6 +1592,69 @@ it("starts a Zoom identity link with user:read:user alone and refuses a content 
   expect(url.origin + url.pathname).toBe("https://zoom.us/oauth/authorize");
   expect(url.searchParams.get("client_id")).toBe("zoom-app");
   expect(url.searchParams.get("scope")).toBe("user:read:user");
+});
+
+it("starts a Microsoft Teams identity link with User.Read alone and refuses a content scope", async () => {
+  const services = createServices([{ ...microsoftTeamsProvider, actions: [] }], {
+    secretCodec: new AesGcmSecretCodec("teams-link-test-key"),
+    database: new SqliteRuntimeDatabase(":memory:"),
+    linkReturnOrigins: ["https://gateway.example"],
+  });
+  const clientConfig = {
+    clientId: "teams-app",
+    clientSecret: "teams-secret",
+    extra: { tenant: "organizations" },
+    secretExtra: {},
+  };
+  await services.connections.setOAuthCredential(
+    "microsoft_teams",
+    {
+      authType: "oauth2",
+      accessToken: "installed-token",
+      tokenType: "Bearer",
+      profile: { accountId: "0f1e2d3c-4b5a-6978-8091-a2b3c4d5e6f7", displayName: "Installer", grantedScopes: [] },
+      metadata: { oauthClientId: "teams-app", oauthClientConfig: clientConfig },
+    },
+    "teams_installed",
+  );
+  await services.clientConfigs.upsertConfig({
+    service: "microsoft_teams",
+    clientId: "teams-app",
+    clientSecret: "teams-secret",
+    extra: { tenant: "organizations" },
+  });
+  const linkOnly = {
+    clientFromConnection: "teams_installed",
+    connectionAlias: "selected",
+    connectionVersionId: "accepted-version",
+    requestedScopes: ["User.Read"],
+    returnUri: "https://gateway.example/links/microsoft_teams/callback",
+    returnState: "signed-gateway-state",
+  };
+
+  await expect(
+    services.flow.startAuthorization({
+      service: "microsoft_teams",
+      connectionName: "link_content",
+      linkOnly: { ...linkOnly, requestedScopes: ["Calendars.Read"] },
+    }),
+  ).rejects.toMatchObject({ code: "invalid_input" });
+  await expect(
+    services.flow.startAuthorization({
+      service: "microsoft_teams",
+      connectionName: "link_with_content",
+      linkOnly: { ...linkOnly, requestedScopes: ["User.Read", "offline_access"] },
+    }),
+  ).rejects.toMatchObject({ code: "invalid_input" });
+  const started = await services.flow.startAuthorization({
+    service: "microsoft_teams",
+    connectionName: "link_teams",
+    linkOnly,
+  });
+  const url = new URL(started.authorizationUrl);
+  expect(url.origin + url.pathname).toBe("https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize");
+  expect(url.searchParams.get("client_id")).toBe("teams-app");
+  expect(url.searchParams.get("scope")).toBe("User.Read");
 });
 
 // Authored runtime fixture: validates the link transport, not live SaaS consent.

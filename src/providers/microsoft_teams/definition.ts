@@ -1,7 +1,11 @@
 import type { ProviderDefinition } from "../../core/types.ts";
 
 import { microsoftTeamsActions } from "./actions.ts";
-import { microsoftTeamsMeetingOptionalScopes, microsoftTeamsOAuthScopes } from "./scopes.ts";
+import {
+  microsoftTeamsMeetingOptionalScopes,
+  microsoftTeamsOAuthScopes,
+  microsoftTeamsProfileScopes,
+} from "./scopes.ts";
 
 /**
  * Microsoft Teams provider backed by Microsoft Graph collaboration APIs.
@@ -19,6 +23,9 @@ export const provider: ProviderDefinition = {
       tokenUrl: "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
       scopes: microsoftTeamsOAuthScopes,
       optionalScopes: microsoftTeamsMeetingOptionalScopes,
+      // A temporary identity proof reads the user back through get_current_user (GET /me).
+      identityScopes: microsoftTeamsProfileScopes,
+      requiredIdentityScopes: microsoftTeamsProfileScopes,
       tokenEndpointAuthMethod: "client_secret_post",
       pkce: { method: "S256" },
       authorizationParams: { response_mode: "query" },
