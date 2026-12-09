@@ -287,6 +287,148 @@ describe("Microsoft Teams meeting records", () => {
   });
 });
 
+describe("Microsoft Teams list_teams_meetings", () => {
+  const window = { startDateTime: "2026-11-01T00:00:00Z", endDateTime: "2026-11-08T00:00:00Z" };
+  const joinUrl = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_1%40thread.v2/0";
+
+  function teamsEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: "AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A-immutable",
+      iCalUId: "040000008200E00074C5B7101A82E008",
+      subject: "Weekly sync",
+      start: { dateTime: "2026-11-02T09:00:00.0000000", timeZone: "UTC" },
+      end: { dateTime: "2026-11-02T09:45:00.0000000", timeZone: "UTC" },
+      type: "occurrence",
+      seriesMasterId: "AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0A-master",
+      isCancelled: false,
+      isOnlineMeeting: true,
+      onlineMeetingProvider: "teamsForBusiness",
+      onlineMeeting: { joinUrl },
+      organizer: { emailAddress: { name: "Host", address: "host@example.com" } },
+      attendees: [],
+      ...overrides,
+    };
+  }
+
+  it("list_teams_meetings_request_shape", async () => {
+    let request: Request | undefined;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = input instanceof Request ? input : new Request(input, init);
+      return Response.json({ value: [] });
+    });
+
+    const result = await execute("list_teams_meetings", window);
+
+    const url = new URL(request!.url);
+    expect(url.origin + url.pathname).toBe("https://graph.microsoft.com/v1.0/me/calendarView");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      startDateTime: "2026-11-01T00:00:00Z",
+      endDateTime: "2026-11-08T00:00:00Z",
+      $select:
+        "id,iCalUId,subject,start,end,isOnlineMeeting,onlineMeeting,onlineMeetingProvider,isCancelled,type,seriesMasterId,organizer,attendees",
+      $top: "50",
+    });
+    expect(request!.headers.get("prefer")).toBe('outlook.timezone="UTC", IdType="ImmutableId"');
+    expect(result).toMatchObject({ ok: true, output: { events: [], nextLink: null } });
+  });
+
+  it("keeps_only_held_teams_meetings", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        value: [
+          teamsEvent({ id: "teams" }),
+          teamsEvent({ id: "skype", onlineMeetingProvider: "skypeForBusiness" }),
+          teamsEvent({ id: "no-provider", onlineMeetingProvider: undefined }),
+          teamsEvent({ id: "unknown-provider", onlineMeetingProvider: "unknown", onlineMeeting: null }),
+          teamsEvent({ id: "null-join-url", onlineMeeting: { joinUrl: null } }),
+          teamsEvent({ id: "no-online-meeting", onlineMeeting: null }),
+          teamsEvent({ id: "cancelled", isCancelled: true }),
+        ],
+      }),
+    );
+
+    const result = await execute("list_teams_meetings", window);
+
+    expect(result).toMatchObject({ ok: true, output: { events: [{ id: "teams" }], nextLink: null } });
+    expect((result as { output: { events: unknown[] } }).output.events).toHaveLength(1);
+  });
+
+  it("empty_filtered_page_keeps_its_next_link", async () => {
+    const nextLink = "https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=x&endDateTime=y&%24skiptoken=abc";
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        value: [teamsEvent({ id: "cancelled", isCancelled: true })],
+        "@odata.nextLink": nextLink,
+      }),
+    );
+
+    const result = await execute("list_teams_meetings", window);
+
+    expect(result).toMatchObject({ ok: true, output: { events: [], nextLink } });
+  });
+
+  it("last_page_answers_null_next_link", async () => {
+    const nextLink = "https://graph.microsoft.com/v1.0/me/calendarView?%24skiptoken=last";
+    let request: Request | undefined;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = input instanceof Request ? input : new Request(input, init);
+      return Response.json({ value: [teamsEvent()] });
+    });
+
+    const result = await execute("list_teams_meetings", { ...window, nextLink });
+
+    expect(request!.url).toBe(nextLink);
+    expect(request!.headers.get("prefer")).toBe('outlook.timezone="UTC", IdType="ImmutableId"');
+    const output = (result as { ok: true; output: Record<string, unknown> }).output;
+    expect(Object.hasOwn(output, "nextLink")).toBe(true);
+    expect(output.nextLink).toBeNull();
+  });
+
+  it("utc_fields_are_rfc3339_z", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ value: [teamsEvent()] }));
+
+    const result = await execute("list_teams_meetings", window);
+
+    expect(result).toMatchObject({
+      ok: true,
+      output: {
+        events: [
+          {
+            startUtc: "2026-11-02T09:00:00Z",
+            endUtc: "2026-11-02T09:45:00Z",
+            start: { dateTime: "2026-11-02T09:00:00.0000000", timeZone: "UTC" },
+            end: { dateTime: "2026-11-02T09:45:00.0000000", timeZone: "UTC" },
+          },
+        ],
+      },
+    });
+  });
+
+  it("non_utc_zone_is_a_provider_error", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json({
+        value: [teamsEvent({ start: { dateTime: "2026-11-02T17:00:00.0000000", timeZone: "China Standard Time" } })],
+      }),
+    );
+
+    const result = await execute("list_teams_meetings", window);
+
+    expect(result).toMatchObject({ ok: false, error: { code: "provider_error" } });
+  });
+
+  it("foreign_next_link_is_refused_unsent", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+
+    const result = await execute("list_teams_meetings", {
+      ...window,
+      nextLink: "https://graph.microsoft.com/v1.0/me/messages?%24skiptoken=abc",
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
 async function execute(actionName: string, input: Record<string, unknown>) {
   const context: ExecutionContext = {
     async getCredential(service) {
