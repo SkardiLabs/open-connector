@@ -13,13 +13,22 @@ import { compactJson, encodePathSegment } from "../../core/request.ts";
 import { microsoftGraphJson, microsoftGraphRequest } from "../outlook/microsoft-graph.ts";
 import { defineOAuthProviderExecutors } from "../provider-executors.ts";
 import { defineProviderProxy } from "../provider-proxy.ts";
-import { readProviderTextBody, requiredInputString } from "../provider-runtime.ts";
+import { providerResponseError, readProviderTextBody, requiredInputString } from "../provider-runtime.ts";
 
 const service = "microsoft_teams";
 const graphBaseUrl = "https://graph.microsoft.com/v1.0";
-// The calendar fields a meeting record needs: the occurrence, its times, people, series, and join URL.
+// The calendar fields a meeting record needs: the occurrence, its times, people, series, and join URL, plus the
+// meeting provider, cancellation, and event type that tell a held Teams meeting from other events.
 const calendarEventSelect =
-  "id,iCalUId,subject,start,end,isOnlineMeeting,onlineMeeting,seriesMasterId,organizer,attendees";
+  "id,iCalUId,subject,start,end,isOnlineMeeting,onlineMeeting,onlineMeetingProvider,isCancelled,type,seriesMasterId,organizer,attendees";
+// Event times in UTC on every page, so a window caller never parses a mailbox time zone.
+const calendarViewPrefer = 'outlook.timezone="UTC"';
+// Both preferences in one Prefer header (UNPROBED U9): UTC times, and event IDs that survive a move between folders.
+const teamsMeetingsPrefer = 'outlook.timezone="UTC", IdType="ImmutableId"';
+// UNPROBED U14: Graph's calendarView page-size default and cap. Callers that never send top page at this size.
+const teamsMeetingsDefaultTop = 50;
+// Graph's dateTimeTimeZone.dateTime: a local date and time with up to seven fractional digits and no offset.
+const graphLocalDateTime = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?$/u;
 
 type Handler = (input: Record<string, unknown>, context: OAuthProviderContext) => Promise<unknown>;
 
@@ -66,6 +75,9 @@ const handlers: ProviderActionHandlers<"microsoft_teams", Handler> = {
   },
   list_calendar_view(input, context) {
     return listCalendarView(input, context);
+  },
+  list_teams_meetings(input, context) {
+    return listTeamsMeetings(input, context);
   },
   get_online_meeting_by_join_url(input, context) {
     return getOnlineMeetingByJoinUrl(input, context);
@@ -254,25 +266,88 @@ async function sendChatMessage(input: Record<string, unknown>, context: OAuthPro
 }
 
 async function listCalendarView(input: Record<string, unknown>, context: OAuthProviderContext): Promise<unknown> {
+  const payload = await readCalendarViewPage(input, context, {
+    operation: "list calendar view",
+    prefer: calendarViewPrefer,
+    top: optionalNumber(input.top),
+  });
+  return listOutput(payload, "events");
+}
+
+async function listTeamsMeetings(input: Record<string, unknown>, context: OAuthProviderContext): Promise<unknown> {
+  const payload = await readCalendarViewPage(input, context, {
+    operation: "list Teams meetings",
+    prefer: teamsMeetingsPrefer,
+    top: optionalNumber(input.top) ?? teamsMeetingsDefaultTop,
+  });
+  // A page whose events are all filtered out still carries its nextLink, so the caller keeps paging.
+  return {
+    events: looseArray(payload.value).filter(isHeldTeamsMeeting).map(withUtcTimes),
+    nextLink: optionalString(payload["@odata.nextLink"]) ?? null,
+  };
+}
+
+interface CalendarViewPageOptions {
+  operation: string;
+  prefer: string;
+  top: number | undefined;
+}
+
+/** One calendarView page: the first from the window, or a later one from the nextLink Graph returned. */
+function readCalendarViewPage(
+  input: Record<string, unknown>,
+  context: OAuthProviderContext,
+  options: CalendarViewPageOptions,
+): Promise<Record<string, unknown>> {
   const nextLink = optionalString(input.nextLink);
-  const payload = await microsoftGraphJson<Record<string, unknown>>(nextLink ?? "me/calendarView", {
+  return microsoftGraphJson<Record<string, unknown>>(nextLink ?? "me/calendarView", {
     ...requestOptions(
       context,
-      "list calendar view",
+      options.operation,
       nextLink
         ? undefined
         : {
             startDateTime: requiredInputString(input.startDateTime, "startDateTime"),
             endDateTime: requiredInputString(input.endDateTime, "endDateTime"),
             $select: calendarEventSelect,
-            $top: optionalNumber(input.top)?.toString(),
+            $top: options.top?.toString(),
           },
       allowCalendarViewNextLink,
     ),
-    // Event times in UTC on every page, so a window caller never parses a mailbox time zone.
-    headers: { prefer: 'outlook.timezone="UTC"' },
+    // Graph applies Prefer per request, so every page sends it.
+    headers: { prefer: options.prefer },
   });
-  return listOutput(payload, "events");
+}
+
+/** A held Teams meeting: a Teams online meeting with a join URL that is not canceled. */
+function isHeldTeamsMeeting(value: unknown): boolean {
+  const event = recordOrEmpty(value);
+  return (
+    event.onlineMeetingProvider === "teamsForBusiness" &&
+    optionalString(optionalRecord(event.onlineMeeting)?.joinUrl) !== undefined &&
+    event.isCancelled === false
+  );
+}
+
+function withUtcTimes(value: unknown): Record<string, unknown> {
+  const event = recordOrEmpty(value);
+  return { ...event, startUtc: utcInstant(event.start, "start"), endUtc: utcInstant(event.end, "end") };
+}
+
+/** RFC 3339 UTC to the second from a Graph dateTimeTimeZone that Prefer put in UTC; any other zone is an error. */
+function utcInstant(value: unknown, field: string): string {
+  const time = recordOrEmpty(value);
+  const timeZone = optionalString(time.timeZone);
+  if (timeZone !== "UTC") {
+    throw providerResponseError(
+      `Microsoft Teams calendar event ${field} is in time zone ${timeZone ?? "(none)"}, not the UTC that was requested.`,
+    );
+  }
+  const match = graphLocalDateTime.exec(optionalString(time.dateTime) ?? "");
+  if (!match) {
+    throw providerResponseError(`Microsoft Teams calendar event ${field}.dateTime is not a Graph local date and time.`);
+  }
+  return `${match[1]}Z`;
 }
 
 async function getOnlineMeetingByJoinUrl(

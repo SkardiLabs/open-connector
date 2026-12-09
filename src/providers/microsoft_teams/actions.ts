@@ -154,35 +154,61 @@ const emailAddress = s.looseObject(
   },
   { description: "Microsoft Graph email address." },
 );
-const calendarEvent = s.looseObject(
+const calendarEventFields: Record<string, JsonSchema> = {
+  id: s.nonEmptyString("Event ID. calendarView expands recurring meetings, so each occurrence has its own ID."),
+  iCalUId: s.string(
+    "Event ID shared by every calendar holding the event. It differs for each occurrence of a recurring series.",
+  ),
+  subject: s.nullableString("Event subject."),
+  start: dateTimeTimeZone,
+  end: dateTimeTimeZone,
+  isOnlineMeeting: s.boolean("Whether the event carries online meeting details."),
+  onlineMeeting: s.nullable(
+    s.looseObject(
+      { joinUrl: s.nullableString("Join URL of the online meeting.") },
+      { description: "Online meeting details of the event." },
+    ),
+  ),
+  onlineMeetingProvider: s.string(
+    "Online meeting provider of the event: teamsForBusiness, skypeForBusiness, skypeForConsumer, or unknown.",
+  ),
+  isCancelled: s.boolean("Whether the event has been canceled."),
+  type: s.string("Event type: singleInstance, occurrence, exception, or seriesMaster."),
+  seriesMasterId: s.nullableString("ID of the series master for an occurrence, or null for a single event."),
+  organizer: s.looseObject({ emailAddress }, { description: "Event organizer." }),
+  attendees: s.array(
+    s.looseObject(
+      {
+        type: s.string("required, optional, or resource."),
+        emailAddress,
+        status: rawObject,
+      },
+      { description: "Event attendee." },
+    ),
+    { description: "Event attendees." },
+  ),
+};
+const calendarEvent = s.looseObject(calendarEventFields, {
+  description: "Microsoft Graph calendar event, limited to the fields meeting records need.",
+});
+const teamsMeetingEvent = s.object(
   {
-    id: s.nonEmptyString("Event ID. calendarView expands recurring meetings, so each occurrence has its own ID."),
-    iCalUId: s.string("Event ID shared by every calendar holding the event, and by every occurrence of a series."),
-    subject: s.nullableString("Event subject."),
-    start: dateTimeTimeZone,
-    end: dateTimeTimeZone,
-    isOnlineMeeting: s.boolean("Whether the event carries online meeting details."),
-    onlineMeeting: s.nullable(
-      s.looseObject(
-        { joinUrl: s.nullableString("Join URL of the online meeting.") },
-        { description: "Online meeting details of the event." },
-      ),
+    ...calendarEventFields,
+    onlineMeetingProvider: s.literal("teamsForBusiness", { description: "Online meeting provider of the event." }),
+    onlineMeeting: s.object(
+      { joinUrl: s.nonEmptyString("Join URL of the Teams meeting.") },
+      { required: ["joinUrl"], additionalProperties: true, description: "Online meeting details of the event." },
     ),
-    seriesMasterId: s.nullableString("ID of the series master for an occurrence, or null for a single event."),
-    organizer: s.looseObject({ emailAddress }, { description: "Event organizer." }),
-    attendees: s.array(
-      s.looseObject(
-        {
-          type: s.string("required, optional, or resource."),
-          emailAddress,
-          status: rawObject,
-        },
-        { description: "Event attendee." },
-      ),
-      { description: "Event attendees." },
-    ),
+    isCancelled: s.literal(false, { description: "Always false: canceled events are left out." }),
+    startUtc: s.dateTime("Start time in UTC, RFC 3339 with Z, to the second, such as 2026-11-02T09:00:00Z."),
+    endUtc: s.dateTime("End time in UTC, RFC 3339 with Z, to the second, such as 2026-11-02T09:45:00Z."),
   },
-  { description: "Microsoft Graph calendar event, limited to the fields meeting records need." },
+  {
+    required: ["id", "start", "end", "onlineMeetingProvider", "onlineMeeting", "isCancelled", "startUtc", "endUtc"],
+    additionalProperties: true,
+    description:
+      "A held Microsoft Teams meeting from the calendar: a Microsoft Graph calendar event with UTC start and end times added.",
+  },
 );
 const onlineMeeting = s.looseObject(
   {
@@ -404,6 +430,26 @@ const actions: MicrosoftTeamsActionSource[] = [
     paginated("events", calendarEvent),
   ),
   action(
+    "list_teams_meetings",
+    "read",
+    "List the connected account's held Microsoft Teams meetings between two times, recurring meetings expanded into occurrences: events whose online meeting provider is teamsForBusiness, with a join URL, and not canceled. Each event adds startUtc and endUtc, and event IDs are immutable. A page can be empty and still have a nextLink; keep paging until nextLink is null.",
+    microsoftTeamsCalendarReadScopes,
+    input(
+      {
+        startDateTime: s.dateTime("Window start, RFC 3339, such as 2026-11-01T00:00:00Z."),
+        endDateTime: s.dateTime("Window end, RFC 3339, such as 2026-11-08T00:00:00Z."),
+        top: s.integer("Calendar events Microsoft Graph reads per page, before non-Teams events are left out.", {
+          minimum: 1,
+          maximum: 1000,
+          default: 50,
+        }),
+        nextLink,
+      },
+      ["startDateTime", "endDateTime"],
+    ),
+    paginated("events", teamsMeetingEvent),
+  ),
+  action(
     "get_online_meeting_by_join_url",
     "read",
     "Find the connected account's online meeting by its join URL, such as a calendar event's onlineMeeting.joinUrl. Returns null when no meeting matches.",
@@ -439,7 +485,7 @@ const actions: MicrosoftTeamsActionSource[] = [
   action(
     "list_meeting_ai_insights",
     "read",
-    "List the Microsoft 365 Copilot AI insights of one online meeting, each with its meeting notes and action items. Needs tenant administrator consent and a Copilot license for the user.",
+    "List the Microsoft 365 Copilot AI insights of one online meeting, each with its meeting notes and action items. Needs tenant administrator consent, and every user of an app that calls this API needs a Microsoft 365 Copilot license.",
     microsoftTeamsAiInsightReadScopes,
     input(
       {
