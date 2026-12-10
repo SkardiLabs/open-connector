@@ -41,6 +41,7 @@ type SlackOAuthTokenKind = "bot" | "user";
 interface SlackPayloadError {
   ok?: boolean;
   error?: string;
+  needed?: string;
   response_metadata?: Record<string, unknown>;
 }
 
@@ -1530,6 +1531,8 @@ function assertSlackPayload(payload: SlackPayloadError): void {
     case "invalid_auth":
     case "token_revoked":
       throw new ProviderRequestError(401, message, payload);
+    case "missing_scope":
+      throw new ProviderRequestError(403, message, payload);
     case "ratelimited":
     case "rate_limited":
       throw new ProviderRequestError(429, message, payload);
@@ -1539,7 +1542,8 @@ function assertSlackPayload(payload: SlackPayloadError): void {
 }
 
 function formatSlackPayloadError(payload: SlackPayloadError): string {
-  const error = payload.error ?? "unknown slack error";
+  const needed = payload.error === "missing_scope" ? optionalString(payload.needed) : undefined;
+  const error = needed ? `missing_scope (${needed})` : (payload.error ?? "unknown slack error");
   const messages = payload.response_metadata?.messages;
   if (!Array.isArray(messages)) {
     return error;
@@ -1555,9 +1559,10 @@ function formatSlackPayloadError(payload: SlackPayloadError): string {
 
 function slackHttpError(response: Response, payload: SlackPayloadError): ProviderRequestError {
   const message = payload.error ? formatSlackPayloadError(payload) : `slack request failed with ${response.status}`;
+  const status = response.status === 400 && payload.error === "missing_scope" ? 403 : response.status;
   // The action envelope carries provider details; retain pacing so callers
   // can resume the same page without guessing when this workspace may retry.
-  return new ProviderRequestError(response.status, message, withRetryAfterSeconds(response, payload));
+  return new ProviderRequestError(status, message, withRetryAfterSeconds(response, payload));
 }
 
 function slackResponseError(message: string): ProviderRequestError {

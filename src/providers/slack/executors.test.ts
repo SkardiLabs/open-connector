@@ -3,6 +3,7 @@ import type { ExecutionContext, ResolvedCredential } from "../../core/types.ts";
 import { Validator } from "@cfworker/json-schema";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { validateActionInput } from "../../core/validation.ts";
+import { serializeRuntimeActionResult } from "../../server/api/runtime-api.ts";
 import { slackbotActions } from "../slackbot/actions.ts";
 import { executors as slackbotExecutors } from "../slackbot/executors.ts";
 import { slackActions } from "./actions.ts";
@@ -1182,6 +1183,32 @@ describe("Slack discovery page validation", () => {
       vi.fn(async () => Response.json({ ok: false, error })),
     );
     await expect(execute({}, context)).resolves.toMatchObject({ ok: false, error: { code } });
+  });
+
+  it.each([200, 400, 403])("reports the scopes Slack needs as an authorization failure (HTTP %i)", async (status) => {
+    // Constructed fixture based on the Slack Web API error.
+    const needed = "channels:read,groups:read";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ ok: false, error: "missing_scope", needed }, { status })),
+    );
+    const result = await execute({}, context);
+    expect(
+      serializeRuntimeActionResult({
+        actionId: "slack.list_conversations",
+        executionId: "fixture-execution",
+        auditPersisted: false,
+        result,
+      }),
+    ).toMatchObject({
+      status: 403,
+      body: {
+        success: false,
+        errorCode: "authorization_failed",
+        message: expect.stringContaining(needed),
+        data: { status: 403, details: { needed } },
+      },
+    });
   });
 });
 

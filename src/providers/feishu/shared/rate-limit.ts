@@ -3,6 +3,7 @@ import { ProviderRequestError, readRetryAfterSeconds } from "../../provider-runt
 interface FeishuRateLimitInput {
   readonly response: Response;
   readonly providerCode: number | null;
+  readonly providerMessage: string | undefined;
   readonly message: string;
   readonly details: Record<string, unknown>;
 }
@@ -12,8 +13,11 @@ const feishuRateLimitedErrorCodes = new Set([11232, 11233, 11247, 230020, 230047
 /** Keep monthly call exhaustion distinct from Feishu and Lark's short request limits. */
 export function mapFeishuRateLimitError(input: FeishuRateLimitInput): ProviderRequestError | undefined {
   const quotaExhausted = input.providerCode === 99991403;
+  // Code 9499 also covers invalid requests. Its message can identify a request limit.
+  const throttled9499 = input.providerCode === 9499 && /^too many requests?$/i.test(input.providerMessage ?? "");
   if (
     !quotaExhausted &&
+    !throttled9499 &&
     input.response.status !== 429 &&
     (input.providerCode === null || !feishuRateLimitedErrorCodes.has(input.providerCode))
   ) {

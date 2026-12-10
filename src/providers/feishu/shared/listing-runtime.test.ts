@@ -67,6 +67,40 @@ async function execute(
 }
 
 describe("Feishu and Lark listing wire failures", () => {
+  it.each([
+    // HTTP status, code and message observed in a document search response.
+    { message: "too many request", status: 429, errorCode: "rate_limited" },
+    // Constructed from the documented Bad Request variant of code 9499.
+    { message: "Bad Request", status: 400, errorCode: "invalid_input" },
+  ])("classifies Feishu error 9499 with message $message as $errorCode", async ({ message, status, errorCode }) => {
+    const request = createFeishuJsonRequest({
+      openBaseUrl: "https://open.feishu.cn/open-apis",
+      accessToken: "fixture-only",
+      fetcher: async () => Response.json({ code: 9499, msg: message }, { status: 400 }),
+    });
+    const result = await createFeishuDocsActionHandlers(request)
+      .search_documents({ query: "fixture" })
+      .then(
+        (output) => ({ ok: true as const, output }),
+        (error: unknown) => toProviderExecutionError(error, "document search failed"),
+      );
+    expect(
+      serializeRuntimeActionResult({
+        actionId: "feishu.search_documents",
+        executionId: "fixture-execution",
+        auditPersisted: false,
+        result,
+      }),
+    ).toMatchObject({
+      status,
+      body: {
+        success: false,
+        errorCode,
+        data: { status, details: { providerStatus: 400, providerCode: 9499 } },
+      },
+    });
+  });
+
   it("rejects incomplete wire pages, recovers valid continuations and preserves explicit empty terminal pages", async () => {
     for (const openBaseUrl of ["https://open.feishu.cn/open-apis", "https://open.larksuite.com/open-apis"]) {
       for (const fixture of fixtures) {
