@@ -16,7 +16,9 @@ import {
   optionalRawString,
   optionalRecord as asOptionalObject,
   optionalString as asOptionalString,
+  requiredRawString,
   requiredRecord,
+  requiredString,
 } from "../../core/cast.ts";
 import { storeResponseInTransit } from "../../core/request.ts";
 import { requireOAuthCredential } from "../provider-credentials.ts";
@@ -30,9 +32,11 @@ import {
 } from "../provider-proxy.ts";
 import {
   createProviderFetch,
+  providerInputError,
   ProviderRequestError,
   providerResponseError,
   providerUserAgent,
+  requiredInputString,
 } from "../provider-runtime.ts";
 
 const dropboxApiBaseUrl = "https://api.dropboxapi.com/2";
@@ -64,15 +68,41 @@ type SharedLinkFileArg = {
   path?: string;
 };
 
+interface DropboxDownloadExpectation {
+  fileId: string;
+  revision?: string;
+}
+
 export const dropboxActionHandlers: ProviderActionHandlers<"dropbox", ActionHandler> = {
   get_current_account(_input, { accessToken, fetcher }) {
     return getCurrentAccount(accessToken, fetcher);
+  },
+  get_path_roots(_input, { accessToken, fetcher }) {
+    return getPathRoots(accessToken, fetcher);
   },
   list_folder(input, { accessToken, fetcher }) {
     return listFolder(input, accessToken, fetcher);
   },
   list_folder_continue(input, { accessToken, fetcher }) {
     return listFolderContinue(input, accessToken, fetcher);
+  },
+  list_folders(input, context) {
+    return listShares(input, context, "list_folders");
+  },
+  list_folders_continue(input, context) {
+    return listShares(input, context, "list_folders", true);
+  },
+  list_mountable_folders(input, context) {
+    return listShares(input, context, "list_mountable_folders");
+  },
+  list_mountable_folders_continue(input, context) {
+    return listShares(input, context, "list_mountable_folders", true);
+  },
+  list_received_files(input, context) {
+    return listShares(input, context, "list_received_files");
+  },
+  list_received_files_continue(input, context) {
+    return listShares(input, context, "list_received_files", true);
   },
   list_file_members(input, { accessToken, fetcher }) {
     return listFileMembers(input, accessToken, fetcher);
@@ -89,8 +119,14 @@ export const dropboxActionHandlers: ProviderActionHandlers<"dropbox", ActionHand
   get_metadata(input, { accessToken, fetcher }) {
     return getMetadata(input, accessToken, fetcher);
   },
+  get_received_file_metadata(input, context) {
+    return getReceivedFileMetadata(input, context);
+  },
   download_file(input, context) {
     return downloadFile(input, context);
+  },
+  download_received_file(input, context) {
+    return downloadReceivedFile(input, context);
   },
   upload_file(input, { accessToken, fetcher }) {
     return uploadFile(input, accessToken, fetcher);
@@ -206,12 +242,12 @@ export const credentialValidators: CredentialValidators = {
   },
 };
 
-async function getCurrentAccount(accessToken: string, fetcher: typeof fetch) {
-  const payload = await dropboxRpcRequest("users/get_current_account", {
-    accessToken,
-    fetcher,
-  });
+function readCurrentAccount(accessToken: string, fetcher: typeof fetch) {
+  return dropboxRpcRequest("users/get_current_account", { accessToken, fetcher });
+}
 
+async function getCurrentAccount(accessToken: string, fetcher: typeof fetch) {
+  const payload = await readCurrentAccount(accessToken, fetcher);
   const name = asOptionalObject(payload.name) ?? {};
   const team = asOptionalObject(payload.team) ?? {};
   const accountType = asOptionalObject(payload.account_type) ?? {};
@@ -233,12 +269,81 @@ async function getCurrentAccount(accessToken: string, fetcher: typeof fetch) {
   };
 }
 
+async function getPathRoots(accessToken: string, fetcher: typeof fetch) {
+  const account = await readCurrentAccount(accessToken, fetcher);
+  const root = requiredRecord(account.root_info, "dropbox root_info", providerResponseError);
+  const kind = root[".tag"];
+  if (kind !== "user" && kind !== "team") {
+    throw providerResponseError("dropbox returned an unsupported account root type");
+  }
+  return {
+    kind,
+    homeNamespaceId: requiredString(root.home_namespace_id, "dropbox home namespace ID", providerResponseError),
+    rootNamespaceId: requiredString(root.root_namespace_id, "dropbox root namespace ID", providerResponseError),
+    homePath:
+      kind === "team" ? requiredRawString(root.home_path, "dropbox team home path", providerResponseError) : null,
+  };
+}
+
+async function listShares(
+  input: Record<string, unknown>,
+  { accessToken, fetcher }: ActionContext,
+  route: "list_folders" | "list_mountable_folders" | "list_received_files",
+  continuePage = false,
+) {
+  const payload = await dropboxRpcRequest(`sharing/${route}${continuePage ? "/continue" : ""}`, {
+    accessToken,
+    fetcher,
+    pathRoot: dropboxPathRoot(input.pathRoot),
+    body: continuePage
+      ? { cursor: requiredRawString(input.cursor, "dropbox sharing cursor", providerInputError) }
+      : compactObject({ limit: optionalNumber(input.limit) }),
+  });
+  const entries = objectArray(payload.entries, "dropbox share entries", providerResponseError);
+  const cursor =
+    payload.cursor == null ? null : requiredRawString(payload.cursor, "dropbox share cursor", providerResponseError);
+  if (cursor !== null && !cursor.trim()) {
+    throw providerResponseError("dropbox returned an empty share cursor");
+  }
+  return {
+    entries: route === "list_received_files" ? entries.map(mapReceivedFile) : entries.map(mapSharedFolder),
+    cursor,
+  };
+}
+
+function mapReceivedFile(row: Record<string, unknown>) {
+  return {
+    id: requiredString(row.id, "dropbox received file ID", providerResponseError),
+    name: requiredRawString(row.name, "dropbox received file name", providerResponseError),
+    pathLower: optionalRawString(row.path_lower) ?? null,
+    parentSharedFolderId: optionalString(row.parent_shared_folder_id) ?? null,
+  };
+}
+
+function mapSharedFolder(row: Record<string, unknown>) {
+  const isTeamFolder = optionalBoolean(row.is_team_folder);
+  const isInsideTeamFolder = optionalBoolean(row.is_inside_team_folder);
+  if (isTeamFolder === undefined || isInsideTeamFolder === undefined) {
+    throw providerResponseError("dropbox shared folder is missing team folder flags");
+  }
+  return {
+    sharedFolderId: requiredString(row.shared_folder_id, "dropbox shared folder ID", providerResponseError),
+    folderId: optionalString(row.folder_id) ?? null,
+    name: requiredRawString(row.name, "dropbox shared folder name", providerResponseError),
+    pathLower: optionalRawString(row.path_lower) ?? null,
+    isTeamFolder,
+    isInsideTeamFolder,
+  };
+}
+
 async function listFolder(input: Record<string, unknown>, accessToken: string, fetcher: typeof fetch) {
+  const pathRoot = dropboxPathRoot(input.pathRoot);
   const payload = await dropboxRpcRequest("files/list_folder", {
     accessToken,
     fetcher,
+    pathRoot,
     body: compactObject({
-      path: optionalString(input.path) ?? "",
+      path: optionalRawString(input.path) ?? "",
       recursive: optionalBoolean(input.recursive),
       include_deleted: optionalBoolean(input.includeDeleted),
       include_mounted_folders: optionalBoolean(input.includeMountedFolders),
@@ -247,35 +352,56 @@ async function listFolder(input: Record<string, unknown>, accessToken: string, f
     }),
   });
 
-  return normalizeListFolderResult(payload);
+  return normalizeListFolderResult(payload, pathRoot !== undefined);
 }
 
 async function listFolderContinue(input: Record<string, unknown>, accessToken: string, fetcher: typeof fetch) {
+  const pathRoot = dropboxPathRoot(input.pathRoot);
   const payload = await dropboxRpcRequest("files/list_folder/continue", {
     accessToken,
     fetcher,
+    pathRoot,
     body: {
       cursor: requireString(input.cursor, "dropbox list_folder cursor"),
     },
   });
 
-  return normalizeListFolderResult(payload);
+  return normalizeListFolderResult(payload, pathRoot !== undefined);
 }
 
-function normalizeListFolderResult(payload: Record<string, unknown>) {
+function normalizeListFolderResult(payload: Record<string, unknown>, scoped: boolean) {
+  const hasMore = optionalBoolean(payload.has_more);
+  if (scoped && hasMore === undefined) {
+    throw providerResponseError("dropbox scoped folder listing is missing has_more");
+  }
+  const entries = scoped
+    ? objectArray(payload.entries, "dropbox scoped folder entries", providerResponseError)
+    : readObjectArray(payload.entries);
   return {
-    entries: readObjectArray(payload.entries).map(mapDropboxMetadata),
+    entries: entries.map(scoped ? mapScopedFolderEntry : mapDropboxMetadata),
     cursor: requireString(payload.cursor, "dropbox cursor"),
-    hasMore: optionalBoolean(payload.has_more) ?? false,
+    hasMore: hasMore ?? false,
   };
+}
+
+function mapScopedFolderEntry(row: Record<string, unknown>) {
+  const tag = row[".tag"];
+  if ((tag !== "file" && tag !== "folder" && tag !== "deleted") || !optionalRawString(row.name)) {
+    throw providerResponseError("dropbox scoped folder listing returned invalid entry metadata");
+  }
+  if (tag !== "deleted" && !optionalString(row.id)) {
+    throw providerResponseError("dropbox scoped folder listing returned an entry without an ID");
+  }
+  return mapDropboxMetadata(row);
 }
 
 async function listFileMembers(input: Record<string, unknown>, accessToken: string, fetcher: typeof fetch) {
   const payload = await dropboxRpcRequest("sharing/list_file_members", {
     accessToken,
     fetcher,
+    pathRoot: dropboxPathRoot(input.pathRoot),
     body: compactObject({
-      file: requireString(input.file, "dropbox file"),
+      file: requiredRawString(input.file, "dropbox file", providerInputError),
       include_inherited: optionalBoolean(input.includeInherited),
       limit: optionalNumber(input.limit),
     }),
@@ -287,6 +413,7 @@ async function listFileMembersContinue(input: Record<string, unknown>, accessTok
   const payload = await dropboxRpcRequest("sharing/list_file_members/continue", {
     accessToken,
     fetcher,
+    pathRoot: dropboxPathRoot(input.pathRoot),
     body: { cursor: requireString(input.cursor, "dropbox file members cursor") },
   });
   return normalizeMembers(payload);
@@ -296,6 +423,7 @@ async function listFolderMembers(input: Record<string, unknown>, accessToken: st
   const payload = await dropboxRpcRequest("sharing/list_folder_members", {
     accessToken,
     fetcher,
+    pathRoot: dropboxPathRoot(input.pathRoot),
     body: compactObject({
       shared_folder_id: requireString(input.sharedFolderId, "dropbox shared folder ID"),
       path: optionalRawString(input.path),
@@ -309,6 +437,7 @@ async function listFolderMembersContinue(input: Record<string, unknown>, accessT
   const payload = await dropboxRpcRequest("sharing/list_folder_members/continue", {
     accessToken,
     fetcher,
+    pathRoot: dropboxPathRoot(input.pathRoot),
     body: { cursor: requireString(input.cursor, "dropbox folder members cursor") },
   });
   return normalizeMembers(payload);
@@ -328,8 +457,9 @@ async function getMetadata(input: Record<string, unknown>, accessToken: string, 
   const payload = await dropboxRpcRequest("files/get_metadata", {
     accessToken,
     fetcher,
+    pathRoot: dropboxPathRoot(input.pathRoot),
     body: compactObject({
-      path: requireString(input.path, "dropbox metadata path"),
+      path: requiredRawString(input.path, "dropbox metadata path", providerInputError),
       include_deleted: optionalBoolean(input.includeDeleted),
       include_has_explicit_shared_members: optionalBoolean(input.includeHasExplicitSharedMembers),
     }),
@@ -367,9 +497,9 @@ async function downloadFile(input: Record<string, unknown>, context: ActionConte
   const response = await fetcher(`${dropboxContentBaseUrl}/files/download`, {
     method: "POST",
     headers: {
-      ...dropboxAuthHeaders(accessToken),
+      ...dropboxAuthHeaders(accessToken, dropboxPathRoot(input.pathRoot)),
       "Dropbox-API-Arg": dropboxApiArg({
-        path: requireString(input.path, "dropbox download path"),
+        path: requiredRawString(input.path, "dropbox download path", providerInputError),
       }),
     },
     signal: context.signal,
@@ -380,6 +510,67 @@ async function downloadFile(input: Record<string, unknown>, context: ActionConte
   }
 
   return storeDropboxDownload(input, response, transitFiles, "download_file");
+}
+
+async function downloadReceivedFile(input: Record<string, unknown>, context: ActionContext) {
+  const { transitFiles } = context;
+  if (!transitFiles) {
+    throw providerInputError("dropbox download_received_file requires local transit file storage");
+  }
+  const fileId = requiredInputString(input.fileId, "dropbox received file ID");
+  const pathRoot = dropboxPathRoot(input.pathRoot);
+  const url = await resolveReceivedFileLink(fileId, context, pathRoot);
+  const response = await requestSharedLinkFile({ url }, context, pathRoot, true);
+  return storeDropboxDownload(input, response, transitFiles, "download_received_file", {
+    fileId,
+    revision: optionalRawString(input.expectedRevision),
+  });
+}
+
+async function getReceivedFileMetadata(input: Record<string, unknown>, context: ActionContext) {
+  const { accessToken, fetcher } = context;
+  const fileId = requiredInputString(input.fileId, "dropbox received file ID");
+  const pathRoot = dropboxPathRoot(input.pathRoot);
+  const url = await resolveReceivedFileLink(fileId, context, pathRoot);
+  const metadata = await dropboxRpcRequest("sharing/get_shared_link_metadata", {
+    accessToken,
+    fetcher,
+    pathRoot,
+    privateLink: true,
+    body: { url },
+  });
+  if (metadata[".tag"] !== "file" || metadata.id !== fileId) {
+    throw providerResponseError("dropbox shared link yielded metadata for a different file");
+  }
+  const sizeBytes = optionalNumber(metadata.size);
+  if (sizeBytes === undefined || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+    throw providerResponseError("dropbox shared link yielded an invalid file size");
+  }
+  return {
+    metadata: {
+      id: fileId,
+      name: requiredRawString(metadata.name, "dropbox received file name", providerResponseError),
+      rev: requiredString(metadata.rev, "dropbox received file revision", providerResponseError),
+      serverModified: requiredString(metadata.server_modified, "dropbox file modification time", providerResponseError),
+      sizeBytes,
+    },
+  };
+}
+
+async function resolveReceivedFileLink(fileId: string, context: ActionContext, pathRoot?: string) {
+  const { accessToken, fetcher } = context;
+  const metadata = await dropboxRpcRequest("sharing/get_file_metadata", {
+    accessToken,
+    fetcher,
+    pathRoot,
+    privateLink: true,
+    body: { file: fileId },
+  });
+  if (metadata.id !== fileId) {
+    throw providerResponseError("dropbox returned shared metadata for a different file");
+  }
+  // Dropbox resolves this link at its content endpoint. The connector never visits it.
+  return requiredString(metadata.preview_url, "dropbox received file preview URL", providerResponseError);
 }
 
 async function uploadFile(input: Record<string, unknown>, accessToken: string, fetcher: typeof fetch) {
@@ -674,36 +865,48 @@ async function getSharedLinkMetadata(input: Record<string, unknown>, accessToken
 }
 
 async function getSharedLinkFile(input: Record<string, unknown>, context: ActionContext) {
-  const { accessToken, fetcher, transitFiles } = context;
+  const { transitFiles } = context;
   if (!transitFiles) {
     throw new ProviderRequestError(400, "dropbox get_shared_link_file requires local transit file storage");
   }
 
-  const arg = compactObject({
+  const arg: SharedLinkFileArg = {
     url: requireString(input.url, "dropbox shared link url"),
     path: optionalString(input.path),
-  }) as SharedLinkFileArg;
+  };
+  const response = await requestSharedLinkFile(arg, context);
+  return storeDropboxDownload(input, response, transitFiles, "get_shared_link_file");
+}
+
+async function requestSharedLinkFile(
+  arg: SharedLinkFileArg,
+  context: ActionContext,
+  pathRoot?: string,
+  privateLink = false,
+) {
+  const { accessToken, fetcher } = context;
   const response = await fetcher(`${dropboxContentBaseUrl}/sharing/get_shared_link_file`, {
     method: "POST",
     headers: {
-      ...dropboxAuthHeaders(accessToken),
+      ...dropboxAuthHeaders(accessToken, pathRoot),
       "Dropbox-API-Arg": dropboxApiArg(arg),
     },
     signal: context.signal,
   });
 
   if (!response.ok) {
-    throw await normalizeDropboxHttpError(response, "dropbox shared link file download failed");
+    throw await normalizeDropboxHttpError(response, "dropbox shared link file download failed", privateLink);
   }
 
-  return storeDropboxDownload(input, response, transitFiles, "get_shared_link_file");
+  return response;
 }
 
 async function storeDropboxDownload(
   input: Record<string, unknown>,
   response: Response,
   transitFiles: TransitFileWriter,
-  actionName: "download_file" | "get_shared_link_file",
+  actionName: "download_file" | "get_shared_link_file" | "download_received_file",
+  expected?: DropboxDownloadExpectation,
 ): Promise<unknown> {
   const normalizedMetadata = mapDropboxMetadata(parseDropboxApiResultHeader(response));
   if (normalizedMetadata.tag !== "file") {
@@ -713,6 +916,14 @@ async function storeDropboxDownload(
   const fileId = normalizedMetadata.id;
   if (!fileId) {
     throw new ProviderRequestError(502, "dropbox download metadata is missing file id");
+  }
+  if (expected && fileId !== expected.fileId) {
+    await response.body?.cancel();
+    throw providerResponseError("dropbox shared link yielded a different file");
+  }
+  if (expected?.revision !== undefined && normalizedMetadata.rev !== expected.revision) {
+    await response.body?.cancel();
+    throw providerResponseError("dropbox received file revision does not match the requested revision");
   }
   const remoteName = normalizedMetadata.name;
   if (!remoteName) {
@@ -812,19 +1023,21 @@ async function dropboxRpcRequest(
     fetcher: typeof fetch;
     body?: Record<string, unknown>;
     allowEmptyResponse?: boolean;
+    pathRoot?: string;
+    privateLink?: boolean;
   },
 ) {
   const response = await input.fetcher(`${dropboxApiBaseUrl}/${path}`, {
     method: "POST",
     headers: {
-      ...dropboxAuthHeaders(input.accessToken),
+      ...dropboxAuthHeaders(input.accessToken, input.pathRoot),
       ...(input.body ? { "content-type": "application/json" } : {}),
     },
     ...(input.body ? { body: JSON.stringify(input.body) } : {}),
   });
 
   if (!response.ok) {
-    throw await normalizeDropboxHttpError(response, `dropbox ${path} failed`);
+    throw await normalizeDropboxHttpError(response, `dropbox ${path} failed`, input.privateLink);
   }
 
   if (input.allowEmptyResponse) {
@@ -833,13 +1046,33 @@ async function dropboxRpcRequest(
   return await readJsonRecord(response);
 }
 
-function dropboxAuthHeaders(accessToken: string) {
-  return {
-    Authorization: `Bearer ${accessToken}`,
-  };
+function dropboxPathRoot(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const root = requiredRecord(value, "dropbox pathRoot", providerInputError);
+  switch (root.kind) {
+    case "home":
+      return JSON.stringify({ ".tag": "home" });
+    case "root":
+      return JSON.stringify({ ".tag": "root", root: requiredInputString(root.namespaceId, "dropbox namespace ID") });
+    case "namespace_id":
+      return JSON.stringify({
+        ".tag": "namespace_id",
+        namespace_id: requiredInputString(root.namespaceId, "dropbox namespace ID"),
+      });
+    default:
+      throw providerInputError("dropbox pathRoot has an unsupported kind");
+  }
 }
 
-async function normalizeDropboxHttpError(response: Response, fallbackMessage: string) {
+function dropboxAuthHeaders(accessToken: string, pathRoot?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+  };
+  if (pathRoot !== undefined) headers["Dropbox-API-Path-Root"] = pathRoot;
+  return headers;
+}
+
+async function normalizeDropboxHttpError(response: Response, fallbackMessage: string, privateLink = false) {
   const contentType = response.headers.get("content-type") ?? "";
   const responseText = await response.text();
   let body: unknown = responseText;
@@ -852,6 +1085,10 @@ async function normalizeDropboxHttpError(response: Response, fallbackMessage: st
     }
   }
 
+  const payload = asOptionalObject(body);
+  const tag = asOptionalString(asOptionalObject(payload?.error)?.[".tag"]);
+  // Sharing failures can echo a link. For account-discovered files expose only the native error tag.
+  if (privateLink) body = tag && /^[a-z_]+$/.test(tag) ? { error: { ".tag": tag } } : null;
   return new ProviderRequestError(
     response.status >= 500 ? 502 : response.status,
     resolveDropboxErrorMessage(body, fallbackMessage),
@@ -899,10 +1136,10 @@ function mapDropboxMetadata(value: unknown) {
   const record = asObject(value);
   return {
     tag: resolveDropboxMetadataTag(record),
-    name: optionalString(record.name) ?? "",
+    name: optionalRawString(record.name) ?? "",
     id: optionalString(record.id) ?? null,
-    pathDisplay: optionalString(record.path_display) ?? null,
-    pathLower: optionalString(record.path_lower) ?? null,
+    pathDisplay: optionalRawString(record.path_display) ?? null,
+    pathLower: optionalRawString(record.path_lower) ?? null,
     clientModified: optionalString(record.client_modified) ?? null,
     serverModified: optionalString(record.server_modified) ?? null,
     rev: optionalString(record.rev) ?? null,
